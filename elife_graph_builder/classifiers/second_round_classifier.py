@@ -1,20 +1,17 @@
 """
 Second-round LLM classifier for in-depth citation fidelity verification.
 
-Uses DeepSeek Reasoner (thinking mode) with expanded evidence to confirm or correct 
-first-round classifications.
+Uses expanded evidence to confirm or revise a first-pass classification.
 """
 
 import json
 import logging
 import os
-from typing import Dict, List, Optional
-from datetime import datetime
+from datetime import UTC, datetime
 
-from openai import OpenAI
-
-from ..models import SecondRoundClassification, EnhancedEvidenceSegment
-from ..config import Config
+from ..llm import completion_options, create_client
+from ..models import EnhancedEvidenceSegment, SecondRoundClassification
+from ..verification import COMPLETED, determination_for
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +126,7 @@ Return JSON with this exact structure:
   "citation_type": "METHODOLOGICAL | CONCEPTUAL | BACKGROUND | ATTRIBUTION",
   "category": "...",
   "confidence": 0.0-1.0,
-  "determination": "CONFIRMED or CORRECTED",
+  "determination": "CONFIRMED if the category is unchanged, CORRECTED if it changed",
   "detailed_explanation": "Write a comprehensive 150-250 word explanation for researchers, explaining your decision in eloquent, accessible language. Structure: (1) What the citing paper claims about the reference, (2) What the reference actually says/provides (cite specific sections/findings), (3) Why this led to your classification decision, (4) Any important nuances or context. Be specific and reference concrete evidence. For CORRECTED determinations, clearly explain why the first-round was wrong. For CONFIRMED issues, explain the specific nature of the problem (e.g., 'The citing paper claims X causes Y, but the reference only shows correlation, not causation').",
   "justification": "Technical 250+ word analysis for system debugging. START with citation type identification and why it matters. For METHODOLOGICAL citations flagged as NOT_SUBSTANTIATE, explicitly state whether the LLM incorrectly expected conceptual support when only data provision was needed. Then explain your determination step-by-step, referencing specific evidence segments by number.",
   "user_overview": "1 sentence verdict. Examples: 'Valid methodological citation - reference provided the claimed data.' OR 'Citation overstates findings - reference shows correlation, not causation.' OR 'Accurate representation of the reference's conclusions.'",
@@ -141,50 +138,33 @@ Return JSON with this exact structure:
 class SecondRoundClassifier:
     """
     LLM-based classifier for in-depth citation verification.
-    
-    Uses GPT-4o with expanded evidence (abstract + 15 segments) to perform
+
+    Uses the configured provider with expanded evidence (abstract + 15 segments) to perform
     second-round classification of citations flagged as suspicious.
     """
-    
-    def __init__(self, model: Optional[str] = None, provider: Optional[str] = None):
+
+    def __init__(self, model: str | None = None, provider: str | None = None):
         """
         Initialize classifier.
-        
+
         Args:
             model: Model to use (defaults based on provider)
             provider: "deepseek" or "openai" (defaults to env var or deepseek)
         """
-        self.provider = provider or os.getenv('LLM_PROVIDER', 'deepseek')
-        
-        if self.provider == 'deepseek':
-            api_key = Config.DEEPSEEK_API_KEY
-            if not api_key:
-                raise ValueError("DEEPSEEK_API_KEY environment variable not set")
-            # Use thinking mode for in-depth analysis
-            self.model = model or 'deepseek-reasoner'
-            self.client = OpenAI(
-                api_key=api_key,
-                base_url=Config.DEEPSEEK_BASE_URL
-            )
-        else:  # openai
-            api_key = Config.OPENAI_API_KEY
-            if not api_key:
-                raise ValueError("OPENAI_API_KEY environment variable not set")
-            self.model = model or os.getenv("OPENAI_MODEL", "gpt-4o")
-            self.client = OpenAI(api_key=api_key)
-        
+        self.provider, self.model, self.client = create_client(provider, model)
+        self.max_tokens = int(os.getenv("VERIFICATION_MAX_TOKENS", "4096"))
+        if self.max_tokens < 1:
+            raise ValueError("VERIFICATION_MAX_TOKENS must be positive")
+
         logger.info(f"SecondRoundClassifier initialized with {self.provider.upper()}: {self.model}")
-    
-    def _format_evidence_list(
-        self, 
-        evidence_segments: List[EnhancedEvidenceSegment]
-    ) -> str:
+
+    def _format_evidence_list(self, evidence_segments: list[EnhancedEvidenceSegment]) -> str:
         """
         Format evidence segments for the prompt.
-        
+
         Args:
             evidence_segments: List of enhanced evidence segments
-            
+
         Returns:
             Formatted string for prompt
         """
@@ -194,25 +174,25 @@ class SecondRoundClassifier:
             if seg.section_title:
                 section_label += f": {seg.section_title}"
             section_label += f", Similarity: {seg.similarity_score:.3f}]"
-            
+
             formatted.append(f"\n{i}. {section_label}\n{seg.text}")
-        
+
         return "\n".join(formatted)
-    
+
     def classify_with_context(
         self,
         citation_context: str,
         section: str,
         reference_citation: str,
         abstract: str,
-        evidence_segments: List[EnhancedEvidenceSegment],
+        evidence_segments: list[EnhancedEvidenceSegment],
         first_round_category: str,
         first_round_confidence: float,
-        first_round_justification: str
+        first_round_justification: str,
     ) -> SecondRoundClassification:
         """
         Perform second-round classification with enhanced evidence.
-        
+
         Args:
             citation_context: The citation context text
             section: Section where citation appears
@@ -222,7 +202,7 @@ class SecondRoundClassifier:
             first_round_category: Category from first round
             first_round_confidence: Confidence from first round
             first_round_justification: Justification from first round
-            
+
         Returns:
             SecondRoundClassification object
         """
@@ -230,14 +210,14 @@ class SecondRoundClassifier:
             f"Classifying with {len(evidence_segments)} evidence segments "
             f"(first round: {first_round_category})"
         )
-        
+
         # Format evidence for prompt
         formatted_evidence = self._format_evidence_list(evidence_segments)
-        
+
         # Truncate abstract if too long
         if len(abstract) > 1500:
             abstract = abstract[:1500] + "..."
-        
+
         # Build prompt
         prompt = SECOND_ROUND_PROMPT_TEMPLATE.format(
             first_round_category=first_round_category,
@@ -247,123 +227,74 @@ class SecondRoundClassifier:
             citation_context=citation_context,
             reference_citation=reference_citation,
             abstract_text=abstract or "(No abstract available)",
-            formatted_evidence=formatted_evidence
+            formatted_evidence=formatted_evidence,
         )
-        
+
+        metadata = {
+            "model_used": self.model,
+            "evidence_count": len(evidence_segments),
+            "abstract_used": abstract,
+            "enhanced_evidence": evidence_segments,
+            "first_round_category": first_round_category,
+            "first_round_confidence": first_round_confidence,
+        }
+
         try:
-            # Call OpenAI API
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=[
                     {
                         "role": "system",
-                        "content": "You are an expert scientific reviewer evaluating citation accuracy."
+                        "content": "You are an expert scientific reviewer evaluating citation accuracy.",
                     },
-                    {
-                        "role": "user",
-                        "content": prompt
-                    }
+                    {"role": "user", "content": prompt},
                 ],
                 response_format={"type": "json_object"},
-                max_completion_tokens=750,  # Allow for detailed justification + user-friendly fields
-                temperature=0.0  # Deterministic for consistent classification
+                **completion_options(
+                    self.provider, self.model, max_tokens=self.max_tokens, thinking=True
+                ),
             )
-            
-            # Parse response
-            result_text = response.choices[0].message.content
-            result = json.loads(result_text)
-            
-            # Extract data
-            citation_type = result.get("citation_type", "UNKNOWN")
-            category = result.get("category", first_round_category)
-            confidence = float(result.get("confidence", 0.5))
-            determination = result.get("determination", "CONFIRMED")
-            detailed_explanation = result.get("detailed_explanation", "")
-            justification = result.get("justification", "")
-            user_overview = result.get("user_overview", "Second-round verification completed.")
-            key_findings = result.get("key_findings", [])
-            recommendation = result.get("recommendation", "NEEDS_REVIEW")
-            
-            # Validate determination
-            if determination not in ["CONFIRMED", "CORRECTED"]:
-                if category != first_round_category:
-                    determination = "CORRECTED"
-                else:
-                    determination = "CONFIRMED"
-            
-            # Validate recommendation
-            if recommendation not in ["ACCURATE", "NEEDS_REVIEW", "MISREPRESENTATION"]:
-                # Infer from category
-                if category == "SUPPORT":
-                    recommendation = "ACCURATE"
-                elif category in ["CONTRADICT", "MISQUOTE"]:
-                    recommendation = "MISREPRESENTATION"
-                else:
-                    recommendation = "NEEDS_REVIEW"
-            
-            # Create classification object
-            classification = SecondRoundClassification(
-                citation_type=citation_type,
-                category=category,
-                confidence=confidence,
-                determination=determination,
-                detailed_explanation=detailed_explanation,
-                justification=justification,
-                user_overview=user_overview,
-                key_findings=key_findings,
-                recommendation=recommendation,
-                classified_at=datetime.now().isoformat(),
-                model_used=self.model,
-                tokens_used=response.usage.total_tokens,
-                evidence_count=len(evidence_segments),
-                abstract_used=abstract,
-                enhanced_evidence=evidence_segments,
-                first_round_category=first_round_category,
-                first_round_confidence=first_round_confidence
+        except Exception as exc:
+            # API errors can contain credentials, request data, or response text.
+            reason = f"Provider request failed ({type(exc).__name__})."
+        else:
+            metadata["tokens_used"] = getattr(
+                getattr(response, "usage", None), "total_tokens", None
             )
-            
-            logger.info(
-                f"Classification complete: {category} ({determination}, "
-                f"confidence: {confidence:.2f}, tokens: {response.usage.total_tokens})"
-            )
-            
-            return classification
-            
-        except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse LLM response as JSON: {e}")
-            logger.error(f"Response text: {result_text}")
-            
-            # Return fallback classification
-            return SecondRoundClassification(
-                category=first_round_category,
-                confidence=first_round_confidence,
-                determination="CONFIRMED",
-                justification=f"EVAL_FAILED: Could not parse LLM response. {str(e)}",
-                classified_at=datetime.now().isoformat(),
-                model_used=self.model,
-                tokens_used=0,
-                evidence_count=len(evidence_segments),
-                abstract_used=abstract,
-                enhanced_evidence=evidence_segments,
-                first_round_category=first_round_category,
-                first_round_confidence=first_round_confidence
-            )
-            
-        except Exception as e:
-            logger.error(f"OpenAI API error: {e}")
-            
-            # Return fallback classification
-            return SecondRoundClassification(
-                category=first_round_category,
-                confidence=first_round_confidence,
-                determination="CONFIRMED",
-                justification=f"EVAL_FAILED: OpenAI API error. {str(e)}",
-                classified_at=datetime.now().isoformat(),
-                model_used=self.model,
-                tokens_used=0,
-                evidence_count=len(evidence_segments),
-                abstract_used=abstract,
-                enhanced_evidence=evidence_segments,
-                first_round_category=first_round_category,
-                first_round_confidence=first_round_confidence
-            )
+            try:
+                choice = response.choices[0]
+                if getattr(choice, "finish_reason", "stop") != "stop":
+                    raise ValueError("Incomplete response")
+                result = json.loads(choice.message.content)
+                if determination_for(result) not in COMPLETED:
+                    raise ValueError("Missing or invalid determination")
+
+                return SecondRoundClassification(
+                    citation_type=result.get("citation_type", "UNKNOWN"),
+                    category=result["category"],
+                    confidence=result["confidence"],
+                    determination=result["determination"],
+                    detailed_explanation=result.get("detailed_explanation", ""),
+                    justification=result["justification"],
+                    user_overview=result.get("user_overview", ""),
+                    key_findings=result.get("key_findings", []),
+                    recommendation=result["recommendation"],
+                    classified_at=datetime.now(UTC).isoformat(),
+                    **metadata,
+                )
+            except json.JSONDecodeError:
+                reason = "The provider returned malformed JSON."
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+                reason = "The provider returned an incomplete or invalid judgment."
+
+        logger.warning("Second-pass check failed: %s", reason)
+        return SecondRoundClassification(
+            determination="FAILED",
+            category=None,
+            confidence=None,
+            recommendation=None,
+            justification=reason,
+            user_overview=reason,
+            classified_at=datetime.now(UTC).isoformat(),
+            **metadata,
+        )

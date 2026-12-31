@@ -1,25 +1,19 @@
 """LLM-based citation classifier using DeepSeek/OpenAI."""
 
-import os
 import json
 import logging
-from typing import List, Optional, Dict
+from typing import List, Optional
 from datetime import datetime
-from openai import OpenAI
-from dotenv import load_dotenv
 
 from ..models import CitationContext, CitationClassification, EvidenceSegment
-from ..config import Config
-
-# Load environment variables
-load_dotenv()
+from ..llm import create_client, completion_options
 
 logger = logging.getLogger(__name__)
 
 
 class LLMClassifier:
     """
-    Classifies citation fidelity using OpenAI GPT models.
+    Classifies citation fidelity using the configured provider.
     
     Evaluates whether evidence from a reference paper supports
     a citation made in a citing paper.
@@ -43,24 +37,7 @@ class LLMClassifier:
             max_tokens: Maximum tokens in response
             provider: "deepseek" or "openai" (defaults to env var or deepseek)
         """
-        self.provider = provider or os.getenv('LLM_PROVIDER', 'deepseek')
-        
-        if self.provider == 'deepseek':
-            self.api_key = api_key or Config.DEEPSEEK_API_KEY
-            if not self.api_key:
-                raise ValueError("DeepSeek API key required. Set DEEPSEEK_API_KEY in .env")
-            self.model = model or 'deepseek-chat'
-            self.client = OpenAI(
-                api_key=self.api_key,
-                base_url=Config.DEEPSEEK_BASE_URL
-            )
-        else:  # openai
-            self.api_key = api_key or Config.OPENAI_API_KEY
-        if not self.api_key:
-            raise ValueError("OpenAI API key required. Set OPENAI_API_KEY in .env")
-            self.model = model or os.getenv('OPENAI_MODEL', 'gpt-5-mini')
-            self.client = OpenAI(api_key=self.api_key)
-        
+        self.provider, self.model, self.client = create_client(provider, model, api_key)
         self.temperature = temperature
         self.max_tokens = max_tokens
         
@@ -283,70 +260,37 @@ Provide your classification in JSON format.
             evidence_segments=context.evidence_segments
         )
         
-        # Call OpenAI API
-        try:
-            # Build API parameters
-            api_params = {
-                "model": self.model,
-                "messages": [{"role": "user", "content": prompt}],
-                "max_completion_tokens": self.max_tokens,
-                "response_format": {"type": "json_object"}
-            }
-            
-            # Only add temperature for models that support it
-            if not self.model.startswith("gpt-5"):
-                api_params["temperature"] = self.temperature
-            
-            response = self.client.chat.completions.create(**api_params)
-            
-            # Parse response
-            result_text = response.choices[0].message.content
-            
-            # Validate response is not empty
-            if not result_text or result_text.strip() == "":
-                logger.error("Empty response from LLM")
-                return CitationClassification(
-                    citation_type="UNKNOWN",
-                    category="EVAL_FAILED",
-                    confidence=0.0,
-                    justification="LLM returned empty response - evaluation system failed.",
-                    classified_at=datetime.now().isoformat(),
-                    model_used=self.model,
-                    tokens_used=response.usage.total_tokens if response.usage else 0
-                )
-            
-            result = json.loads(result_text)
-            
-            # Extract token usage
-            tokens_used = response.usage.total_tokens
-            
-            # Extract citation_type (with fallback)
-            citation_type = result.get('citation_type', 'UNKNOWN')
-            
-            logger.info(
-                f"✅ Classification: {result['classification']} "
-                f"(type: {citation_type}, confidence: {result['confidence']:.2f}, tokens: {tokens_used})"
-            )
-            
-            return CitationClassification(
-                citation_type=citation_type,
-                category=result['classification'],
-                confidence=float(result['confidence']),
-                justification=result['justification'],
-                classified_at=datetime.now().isoformat(),
-                model_used=self.model,
-                tokens_used=tokens_used
-            )
-            
-        except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse JSON response: {e}")
-            logger.error(f"Response text: {response.choices[0].message.content}")
-            raise
-        
-        except Exception as e:
-            logger.error(f"OpenAI API error: {e}")
-            raise
-    
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "user", "content": prompt}],
+            response_format={"type": "json_object"},
+            **completion_options(
+                self.provider, self.model, max_tokens=self.max_tokens, temperature=self.temperature
+            ),
+        )
+        if getattr(response.choices[0], "finish_reason", "stop") != "stop":
+            raise ValueError("Incomplete first-pass response")
+        result = json.loads(response.choices[0].message.content or "")
+        if result["classification"] not in (
+            "SUPPORT", "CONTRADICT", "NOT_SUBSTANTIATE", "IRRELEVANT",
+            "OVERSIMPLIFY", "MISQUOTE", "INDIRECT", "ETIQUETTE",
+        ):
+            raise ValueError("Unrecognized first-pass category")
+        if type(result["confidence"]) not in (int, float) or not 0 <= result["confidence"] <= 1:
+            raise ValueError("Invalid first-pass confidence")
+        if not isinstance(result["justification"], str) or not result["justification"].strip():
+            raise ValueError("Missing first-pass justification")
+        return CitationClassification(
+            citation_type=result.get("citation_type", "UNKNOWN"),
+            category=result["classification"],
+            confidence=result["confidence"],
+            justification=result["justification"],
+            classified_at=datetime.now().isoformat(),
+            model_used=self.model,
+            tokens_used=response.usage.total_tokens if response.usage else 0,
+            evidence_count=min(3, len(context.evidence_segments)),
+        )
+
     def classify_batch(
         self,
         citation_format: str,
@@ -386,7 +330,7 @@ Provide your classification in JSON format.
                     
             except Exception as e:
                 logger.error(
-                    f"Failed to classify context {context.instance_id}: {e}"
+                    f"Failed to classify context {context.instance_id}: {type(e).__name__}"
                 )
                 # Add error classification
                 classifications.append(
@@ -394,7 +338,7 @@ Provide your classification in JSON format.
                         citation_type="UNKNOWN",
                         category="ERROR",
                         confidence=0.0,
-                        justification=f"Classification failed: {str(e)}",
+                        justification=f"Classification failed: {type(e).__name__}",
                         classified_at=datetime.now().isoformat(),
                         model_used=self.model
                     )

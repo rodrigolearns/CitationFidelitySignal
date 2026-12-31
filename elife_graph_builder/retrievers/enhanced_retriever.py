@@ -5,9 +5,8 @@ Provides expanded evidence with section awareness and full abstracts.
 """
 
 import logging
-from typing import List, Tuple, Optional, Dict
+from typing import List, Tuple, Dict
 from lxml import etree
-import numpy as np
 
 from ..models import EnhancedEvidenceSegment
 from .bm25_retriever import BM25Retriever
@@ -209,14 +208,16 @@ class EnhancedEvidenceRetriever:
         
         # 3. Build BM25 index from paragraphs
         paragraph_texts = [p[0] for p in paragraphs_with_sections]
-        num_paragraphs = self.bm25.build_index_from_paragraphs(paragraph_texts)
+        # Concurrent checks can read different papers. Keep the mutable index local.
+        index = BM25Retriever()
+        num_paragraphs = index.build_index_from_paragraphs(paragraph_texts)
         
-        if num_paragraphs == 0 or self.bm25.bm25 is None:
+        if num_paragraphs == 0:
             logger.warning("BM25 index build failed")
             return abstract, []
         
         # 4. Get BM25 candidates (top 30 for re-ranking)
-        bm25_candidates = self.bm25.search(citation_context, top_n=30)
+        bm25_candidates = index.search(citation_context, top_n=30)
         
         if not bm25_candidates:
             logger.warning("No BM25 candidates found")
@@ -253,7 +254,8 @@ class EnhancedEvidenceRetriever:
                     section_title=section_title,
                     text=para_text[:500],  # Limit to 500 chars per segment
                     paragraph_context=para_text,  # Full paragraph
-                    similarity_score=weighted_sim,
+                    similarity_score=sim,
+                    ranking_score=weighted_sim,
                     retrieval_method="hybrid_enhanced",
                     paragraph_index=cand.index
                 )
