@@ -154,8 +154,6 @@ class EnhancedContextExtractor:
         """
         Extract only relevant sections based on citation location and type.
         
-        This is the KEY optimization for cost reduction (67% token savings).
-        
         Args:
             xml_path: Path to XML file
             citation_section: Section where citation appears (e.g., "Discussion")
@@ -206,60 +204,30 @@ class EnhancedContextExtractor:
         return relevant
     
     def get_citation_location(
-        self,
-        xml_path: Path,
-        ref_id: str
-    ) -> Optional[Dict[str, any]]:
-        """
-        Find the location of a citation in the paper.
-        
-        Returns:
-            Dict with 'section', 'section_title', 'paragraph_number', 'full_paragraph', 'surrounding_context'
-        """
-        try:
-            tree = etree.parse(str(xml_path))
-            root = tree.getroot()
-            
-            body = root.find('.//body')
-            if body is None:
-                return None
-            
-            # Search for citation anchor
-            for sec in body.findall('.//sec'):
-                section_type = sec.get('sec-type', '')
-                title_elem = sec.find('.//title')
-                section_title = self._get_text_content(title_elem) if title_elem is not None else ''
-                section_name = self._map_section_type(section_type, section_title)
-                
-                # Find all paragraphs in section
-                paragraphs = sec.findall('.//p')
-                for para_idx, para in enumerate(paragraphs):
-                    # Check if this paragraph contains the citation
-                    xrefs = para.findall('.//xref')
-                    for xref in xrefs:
-                        if xref.get('ref-type') == 'bibr' and xref.get('rid') == ref_id:
-                            # Found the citation!
-                            full_paragraph = self._get_text_content(para)
-                            
-                            # Get surrounding context (2 paragraphs before/after)
-                            surrounding = self._get_surrounding_paragraphs(
-                                paragraphs, para_idx, context_size=2
-                            )
-                            
-                            return {
-                                'section': section_name,
-                                'section_title': section_title,
-                                'paragraph_number': para_idx + 1,
-                                'full_paragraph': full_paragraph,
-                                'surrounding_context': surrounding
-                            }
-            
+        self, xml_path: Path, ref_id: str, instance_id: int = 1
+    ) -> Optional[Dict]:
+        """Find the requested occurrence, counting nested section paragraphs once."""
+        root = etree.parse(str(xml_path)).getroot()
+        anchors = root.xpath(
+            './/xref[@ref-type="bibr" and @rid=$ref and ancestor::p]', ref=ref_id
+        )
+        if not 1 <= instance_id <= len(anchors):
             return None
-            
-        except Exception as e:
-            self.logger.error(f"Failed to get citation location from {xml_path}: {e}")
+        paragraph = next(anchors[instance_id - 1].iterancestors("p"))
+        section = next(paragraph.iterancestors("sec"), None)
+        if section is None:
             return None
-    
+        paragraphs = section.findall(".//p")
+        index = paragraphs.index(paragraph)
+        title = self._get_text_content(section.find("./title"))
+        return {
+            "section": self._map_section_type(section.get("sec-type", ""), title),
+            "section_title": title,
+            "paragraph_number": index + 1,
+            "full_paragraph": self._get_text_content(paragraph),
+            "surrounding_context": self._get_surrounding_paragraphs(paragraphs, index),
+        }
+
     # Helper methods
     
     def _extract_abstract(self, root: etree.Element) -> Optional[str]:

@@ -5,7 +5,7 @@ Applies citation type-specific section prioritization to retrieve more relevant 
 """
 
 import logging
-from typing import List, Tuple, Dict, Optional
+from typing import List, Tuple, Optional
 from lxml import etree
 
 from ..models import EnhancedEvidenceSegment
@@ -104,10 +104,9 @@ class TypeAwareEnhancedRetriever:
         - BACKGROUND citations prioritize Abstract and Introduction sections
     """
     
-    def __init__(self):
+    def __init__(self, semantic: Optional[SemanticRetriever] = None):
         """Initialize retrievers."""
-        self.bm25 = BM25Retriever()
-        self.semantic = SemanticRetriever()
+        self.semantic = semantic if semantic is not None else SemanticRetriever()
         self.section_weights = TYPE_AWARE_SECTION_WEIGHTS
         logger.info("TypeAwareEnhancedRetriever initialized")
     
@@ -336,15 +335,17 @@ class TypeAwareEnhancedRetriever:
         
         # 3. Build BM25 index from paragraphs
         paragraph_texts = [p[0] for p in paragraphs_with_sections]
-        num_paragraphs = self.bm25.build_index_from_paragraphs(paragraph_texts)
+        # Concurrent checks can read different papers. Keep the mutable index local.
+        index = BM25Retriever()
+        num_paragraphs = index.build_index_from_paragraphs(paragraph_texts)
         
-        if num_paragraphs == 0 or self.bm25.bm25 is None:
+        if num_paragraphs == 0:
             logger.warning("BM25 index build failed")
             return abstract, []
         
         # 4. Get BM25 candidates (retrieve more for better re-ranking)
         candidate_count = min(top_n * 3, len(paragraph_texts))  # Get 3x candidates
-        bm25_candidates = self.bm25.search(citation_context, top_n=candidate_count)
+        bm25_candidates = index.search(citation_context, top_n=candidate_count)
         
         if not bm25_candidates:
             logger.warning("No BM25 candidates found")
@@ -402,7 +403,8 @@ class TypeAwareEnhancedRetriever:
                     section_title=section_title,
                     text=para_text[:500],  # Limit to 500 chars for display
                     paragraph_context=para_text,  # Full paragraph for context
-                    similarity_score=adjusted_score,  # Store adjusted score
+                    similarity_score=sim,
+                    ranking_score=adjusted_score,
                     retrieval_method=f"type_aware_{citation_type.lower()}",
                     paragraph_index=cand.index
                 )

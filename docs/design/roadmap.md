@@ -1,3 +1,5 @@
+> **Historical design note.** This proposal includes ideas and targets that may differ from the current implementation. See the [project overview](../../README.md) and [setup guide](../setup.md) for the working system.
+
 # Enhancement & Improvement Roadmap
 
 This document tracks planned improvements and enhancements for the Citation Fidelity Signal system.

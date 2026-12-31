@@ -14,8 +14,11 @@ Phase B: Synthesis & Reporting
 """
 
 import logging
+from datetime import datetime, UTC
+
+from lxml import etree
 from pathlib import Path
-from typing import Optional, Dict, List
+from typing import Optional, Dict
 
 from .extractors.enhanced_context_extractor import EnhancedContextExtractor
 from .matchers.relationship_matcher import RelationshipMatcher
@@ -24,6 +27,9 @@ from .analyzers.impact_analyzer import ImpactSynthesizer
 from .graph.neo4j_importer import StreamingNeo4jImporter
 from .models import ProblematicPaperAnalysis
 from .config import Config
+from .parsers.jats_parser import JATSParser
+from .utils.xml_cache import cached_xml
+from .verification import IMPACT_CATEGORIES, effective_classification, parse_contexts
 
 logger = logging.getLogger(__name__)
 
@@ -33,14 +39,14 @@ class ImpactAssessmentWorkflow:
     
     def __init__(
         self,
-        use_batch_api: bool = True,
+        use_batch_api: bool = False,
         samples_dir: Optional[Path] = None
     ):
         """
         Initialize workflow.
         
         Args:
-            use_batch_api: Use Batch API for Phase B (50% cost savings)
+            use_batch_api: Legacy flag. Synthesis is synchronous.
             samples_dir: Directory containing XML files
         """
         self.samples_dir = samples_dir or Config.SAMPLES_DIR
@@ -48,7 +54,6 @@ class ImpactAssessmentWorkflow:
         # Initialize components
         self.extractor = EnhancedContextExtractor()
         self.matcher = RelationshipMatcher()
-        # Use provider defaults (deepseek-chat or gpt-5.2 based on LLM_PROVIDER env var)
         self.citation_analyzer = CitationAnalyzer(use_caching=True)
         self.impact_synthesizer = ImpactSynthesizer(use_batch_api=use_batch_api)
         self.neo4j = StreamingNeo4jImporter(
@@ -63,7 +68,6 @@ class ImpactAssessmentWorkflow:
     
     def _setup_logging(self):
         """Set up dedicated log file for Workflow 5 that captures ALL components."""
-        from datetime import datetime
         
         # Create logs directory if it doesn't exist
         log_dir = Path("logs")
@@ -91,7 +95,7 @@ class ImpactAssessmentWorkflow:
         root_package_logger.setLevel(logging.DEBUG)
         
         # Also add to this specific logger
-        self.logger.addHandler(file_handler)
+        self._file_handler = file_handler
         self.logger.setLevel(logging.DEBUG)
         
         # Write initial log message
@@ -147,19 +151,19 @@ class ImpactAssessmentWorkflow:
                 phase_a_assessments=phase_a_assessments,
                 phase_b_analysis=phase_b_analysis,
                 overall_classification=phase_b_analysis.overall_classification,
-                report_generated_at=data['timestamp'],
-                model_used="deepseek-chat/deepseek-reasoner"
+                report_generated_at=datetime.now(UTC).isoformat(),
+                model_used=f"{self.citation_analyzer.model}/{self.impact_synthesizer.model}"
             )
             
             # Step 5: Store in Neo4j
             self.logger.info("💾 Storing results in Neo4j...")
-            self.neo4j.store_impact_analysis(article_id, analysis.dict())
+            self.neo4j.store_impact_analysis(article_id, analysis.model_dump())
             
             self.logger.info(f"✅ Workflow 5: Complete - Classification: {analysis.overall_classification}")
             return analysis
             
         except Exception as e:
-            self.logger.error(f"Analysis failed for {article_id}: {e}")
+            self.logger.error("Analysis failed for %s (%s)", article_id, type(e).__name__)
             raise
     
     def _gather_enriched_data(self, article_id: str) -> Optional[Dict]:
@@ -174,21 +178,20 @@ class ImpactAssessmentWorkflow:
         Returns:
             Dict with all required data
         """
-        from datetime import datetime
         
         self.logger.info(f"Gathering data for article {article_id}...")
         
         # Get citing paper XML
-        citing_xml = self.samples_dir / f"elife-{article_id}.xml"
-        if not citing_xml.exists():
-            self.logger.error(f"XML not found: {citing_xml}")
+        citing_xml = cached_xml(self.samples_dir, article_id)
+        if not citing_xml:
+            self.logger.error(f"Missing XML for {article_id} in {self.samples_dir}")
             return None
         
         # Extract citing paper metadata
         citing_metadata = self._extract_paper_metadata(citing_xml)
         
         # Get problematic citations from Neo4j
-        problematic_citations = self._get_problematic_citations(article_id)
+        problematic_citations, total_contexts = self._get_problematic_citations(article_id)
         
         if not problematic_citations:
             self.logger.warning(f"No problematic citations found for {article_id}")
@@ -205,30 +208,21 @@ class ImpactAssessmentWorkflow:
         reference_papers = {}
         for citation in enriched_citations:
             ref_id = citation['target_article_id']
+            ref_xml = cached_xml(self.samples_dir, ref_id)
+            if not ref_xml:
+                raise ValueError(f"Missing XML for cited paper {ref_id}")
             if ref_id not in reference_papers:
-                ref_xml = self.samples_dir / f"elife-{ref_id}.xml"
-                if ref_xml.exists():
-                    ref_metadata = self._extract_paper_metadata(ref_xml)
-                    
-                    # Extract only relevant sections (KEY optimization!)
-                    # Get citation type from either classification or second_round
-                    citation_type = 'UNKNOWN'
-                    if 'classification' in citation:
-                        citation_type = citation['classification'].get('citation_type', 'UNKNOWN')
-                    elif 'second_round' in citation:
-                        citation_type = citation['second_round'].get('citation_type', 'UNKNOWN')
-                    
-                    relevant_sections = self.extractor.extract_relevant_sections(
-                        ref_xml,
-                        citation['section'],
-                        citation_type
-                    )
-                    
-                    reference_papers[ref_id] = {
-                        'title': ref_metadata['title'],
-                        'sections': relevant_sections
-                    }
-        
+                reference_papers[ref_id] = {
+                    "title": self._extract_paper_metadata(ref_xml)["title"],
+                    "sections": {},
+                }
+            sections = self.extractor.extract_relevant_sections(
+                ref_xml, citation["section"], citation["classification"].get("citation_type", "UNKNOWN")
+            )
+            if not sections:
+                raise ValueError(f"No relevant sections available for paper {ref_id}")
+            reference_papers[ref_id]["sections"].update(sections)
+
         return {
             'citing_paper': {
                 'article_id': article_id,
@@ -242,50 +236,48 @@ class ImpactAssessmentWorkflow:
                 'title': citing_metadata['title'],
                 'authors': [a['name'] for a in citing_metadata['authors']],
                 'doi': citing_metadata.get('doi', ''),
-                'total_citations': len(problematic_citations)
+                'total_citations': total_contexts
             },
             'problematic_citations': enriched_citations,
             'reference_papers': reference_papers,
-            'total_citations': len(problematic_citations),
-            'timestamp': datetime.now().isoformat()
+            'total_citations': total_contexts,
+            'timestamp': datetime.now(UTC).isoformat()
         }
     
     def _extract_paper_metadata(self, xml_path: Path) -> Dict:
         """Extract paper metadata from XML."""
         authors = self.extractor.extract_authors_with_affiliations(xml_path)
-        sections = self.extractor.extract_full_sections(xml_path)
-        
-        return {
-            'title': sections.get('Abstract', '')[:100],  # Placeholder
-            'authors': authors,
-            'doi': '',  # TODO: Extract from XML
-            'sections': sections
-        }
-    
-    def _get_problematic_citations(self, article_id: str) -> List[Dict]:
-        """Get problematic citations from Neo4j."""
+        metadata = JATSParser().extract_metadata(etree.parse(str(xml_path)).getroot(), xml_path)
+        return {"title": metadata.title, "authors": authors, "doi": metadata.doi}
+
+    def _get_problematic_citations(self, article_id: str) -> tuple[list[dict], int]:
+        """Select current flags, while counting all qualified contexts separately."""
         with self.neo4j.driver.session() as session:
             result = session.run("""
                 MATCH (source:Article {article_id: $article_id})-[c:CITES]->(target:Article)
                 WHERE c.qualified = true AND c.citation_contexts_json IS NOT NULL
-                RETURN target.article_id as target_id,
-                       c.citation_contexts_json as contexts_json
+                RETURN target.article_id AS target_id, c.reference_id AS ref_id,
+                       c.citation_contexts_json AS contexts_json
+                ORDER BY target_id, ref_id
             """, article_id=article_id)
-            
             problematic = []
-            import json
-            
+            total = 0
             for record in result:
-                contexts = json.loads(record['contexts_json'])
+                contexts = parse_contexts(record["contexts_json"])
+                if contexts is None:
+                    raise ValueError("Cannot assess a paper with damaged citation data")
                 for ctx in contexts:
-                    if ctx.get('classification', {}).get('category') in [
-                        'NOT_SUBSTANTIATE', 'CONTRADICT', 'OVERSIMPLIFY', 'MISQUOTE'
-                    ]:
-                        ctx['target_article_id'] = record['target_id']
-                        problematic.append(ctx)
-            
-            return problematic
-    
+                    total += 1
+                    latest = effective_classification(ctx)
+                    if latest.get("category") in IMPACT_CATEGORIES:
+                        problematic.append({
+                            **ctx,
+                            "target_article_id": record["target_id"],
+                            "ref_id": record["ref_id"],
+                            "classification": latest,
+                        })
+            return problematic, total
+
     def _enrich_citation_context(
         self,
         citation: Dict,
@@ -298,7 +290,9 @@ class ImpactAssessmentWorkflow:
         location = None
         
         if ref_id:
-            location = self.extractor.get_citation_location(citing_xml, ref_id)
+            location = self.extractor.get_citation_location(
+                citing_xml, ref_id, citation.get("instance_id", 1)
+            )
         
         if not location:
             # If no location found, use section from citation context
@@ -310,14 +304,14 @@ class ImpactAssessmentWorkflow:
         
         # Get reference paper metadata for relationship matching
         ref_id = citation['target_article_id']
-        ref_xml = self.samples_dir / f"elife-{ref_id}.xml"
+        ref_xml = cached_xml(self.samples_dir, ref_id)
         
         shared_authors = []
         shared_affiliations = []
         is_self_citation = False
         is_same_institution = False
         
-        if ref_xml.exists():
+        if ref_xml:
             ref_authors = self.extractor.extract_authors_with_affiliations(ref_xml)
             
             # Check relationships
@@ -331,42 +325,24 @@ class ImpactAssessmentWorkflow:
                 ref_authors
             )
         
-        # Extract full paragraph and surrounding context from citing XML
-        full_paragraph = ""
-        surrounding_context = ""
-        
-        try:
-            # Get all text from the section where citation appears
-            citing_sections = self.extractor.extract_full_sections(citing_xml)
-            section_text = citing_sections.get(location['section'], '')
-            
-            if section_text:
-                # For now, use the first ~1000 chars from the section as "full paragraph"
-                # and ~2000 chars as "surrounding context"
-                # TODO: Improve this to extract actual paragraphs using paragraph_number
-                full_paragraph = section_text[:1000]
-                surrounding_context = section_text[:2000]
-        except Exception as e:
-            self.logger.warning(f"Could not extract full paragraph: {e}")
-            # Fallback to context_text
-            full_paragraph = citation.get('context_text', '')
-            surrounding_context = citation.get('context_text', '')
-        
         # Combine all enriched data
         enriched = {
             **citation,
             **location,
-            'full_paragraph': full_paragraph,
-            'surrounding_context': surrounding_context,
+            'full_paragraph': location.get('full_paragraph') or citation.get('context_text', ''),
+            'surrounding_context': location.get('surrounding_context') or citation.get('context_text', ''),
             'shared_authors': shared_authors,
             'shared_affiliations': shared_affiliations,
             'is_self_citation': is_self_citation,
             'is_same_institution': is_same_institution,
-            'citation_age_years': 0.0  # TODO: Calculate from publication dates
         }
         
         return enriched
     
     def close(self):
         """Close connections."""
+        logging.getLogger('elife_graph_builder').removeHandler(self._file_handler)
+        self._file_handler.close()
+        self.citation_analyzer.client.close()
+        self.impact_synthesizer.client.close()
         self.neo4j.close()

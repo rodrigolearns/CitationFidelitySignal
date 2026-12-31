@@ -10,6 +10,7 @@ from .parsers.parallel_parser import ParallelParser
 from .matchers.elife_matcher import ELifeRegistry, ELifeMatcher
 from .graph.neo4j_importer import StreamingNeo4jImporter
 from .progress_tracker import ProgressTracker
+from .utils.xml_cache import cached_xml
 from .utils.xml_cleanup import cleanup_non_citing_articles
 
 logger = logging.getLogger(__name__)
@@ -72,13 +73,10 @@ class StreamingCitationPipeline:
         failed = 0
         
         for article_id in missing_ids:
-            # Try both v1 and v2 (most common versions)
-            for version in [1, 2]:
-                xml_path = self.samples_dir / f"elife-{article_id}-v{version}.xml"
-                if xml_path.exists():
-                    xml_files.append(xml_path)
-                    cached += 1
-                    break
+            xml_path = cached_xml(self.samples_dir, article_id)
+            if xml_path is not None:
+                xml_files.append(xml_path)
+                cached += 1
             else:
                 # Not cached, download using fetcher (with automatic version detection)
                 try:
@@ -146,15 +144,10 @@ class StreamingCitationPipeline:
         processed = 0
         batch_num = 0
         current_page = start_page
-        max_batches = (total_articles // batch_size) + 1 if total_articles else None
         
         while True:
             if total_articles and processed >= total_articles:
                 logger.info(f"✅ Reached target of {total_articles} articles")
-                break
-            
-            if max_batches and batch_num >= max_batches:
-                logger.info(f"✅ Completed {max_batches} batches")
                 break
             
             batch_num += 1
@@ -162,16 +155,22 @@ class StreamingCitationPipeline:
             
             try:
                 # Download using persistent fetcher from current page
-                xml_files = self.fetcher.download_sample_articles(batch_size, page=current_page)
+                remaining = total_articles - processed if total_articles else batch_size
+                xml_files = self.fetcher.download_sample_articles(
+                    min(batch_size, remaining), page=current_page, exclude=self.tracker.processed_ids
+                )
                 
                 if not xml_files:
-                    logger.error("❌ No articles downloaded - stopping")
+                    logger.info("No more articles found")
                     break
                 
                 # Parse
                 parser = ParallelParser()
                 results = parser.parse_batch(xml_files, method="threading", show_progress=False)
                 
+                if not results:
+                    raise RuntimeError("No downloaded XML could be parsed")
+
                 # Extract articles and edges
                 articles = []
                 edges = []
@@ -197,6 +196,9 @@ class StreamingCitationPipeline:
                     pub_date = metadata.publication_date.isoformat() if metadata.publication_date else str(metadata.publication_year)
                     self.tracker.mark_processed(metadata.article_id, pub_date)
                 
+                if not articles:
+                    raise RuntimeError("Downloaded IDs already processed. Check cached XML and pagination.")
+
                 # Import source articles first
                 logger.info(f"   → Importing {len(articles)} articles to Neo4j...")
                 self.neo4j.import_articles_batch(articles)
@@ -225,8 +227,8 @@ class StreamingCitationPipeline:
                 # Update stats and save progress
                 processed += len(articles)
                 
-                # Advance to next page for next batch
-                current_page += 1
+                # A batch may end mid-page, so resume there and exclude processed IDs.
+                current_page = self.fetcher.last_api_page
                 self.tracker.last_api_page = current_page
                 self.tracker.save()  # Save checkpoint after each batch
                 
@@ -244,10 +246,7 @@ class StreamingCitationPipeline:
                 break
             except Exception as e:
                 logger.error(f"❌ Error processing batch {batch_num}: {e}")
-                import traceback
-                traceback.print_exc()
-                logger.info("⚠️  Stopping due to error")
-                break
+                raise
         
         # Final stats
         final_stats = self.neo4j.get_stats()

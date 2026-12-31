@@ -3,7 +3,6 @@
 import numpy as np
 from typing import List
 import logging
-from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
 
 from ..models import EvidenceSegment
@@ -23,6 +22,9 @@ class SemanticRetriever:
             model_name: Name of sentence-transformers model to use
                        Default: all-MiniLM-L6-v2 (fast, good quality)
         """
+        # Keep graph tools, CLI help and unit tests independent of model downloads.
+        from sentence_transformers import SentenceTransformer
+
         logger.info(f"Loading sentence transformer model: {model_name}")
         self.model = SentenceTransformer(model_name)
         self.model_name = model_name

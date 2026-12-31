@@ -136,9 +136,9 @@ class TestELifeMatcher:
         
         # bib1 is cited twice, so should have 2 anchors
         bib1_edge = next((e for e in edges if e.reference_id == "bib1"), None)
-        if bib1_edge:
-            assert bib1_edge.citation_count == 2
-            assert len(bib1_edge.citation_anchors) == 2
+        assert bib1_edge is not None
+        assert bib1_edge.citation_count == 2
+        assert len(bib1_edge.citation_anchors) == 2
     
     def test_sections_collected(
         self, 
@@ -158,9 +158,9 @@ class TestELifeMatcher:
         
         # bib1 is cited in Introduction and Results
         bib1_edge = next((e for e in edges if e.reference_id == "bib1"), None)
-        if bib1_edge:
-            assert "Introduction" in bib1_edge.sections
-            assert "Results" in bib1_edge.sections
+        assert bib1_edge is not None
+        assert "Introduction" in bib1_edge.sections
+        assert "Results" in bib1_edge.sections
     
     def test_no_edges_for_non_elife_citations(
         self, 

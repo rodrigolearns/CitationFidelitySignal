@@ -2,7 +2,6 @@
 
 import os
 from pathlib import Path
-from typing import Optional
 from dotenv import load_dotenv
 
 # Load environment variables
@@ -27,11 +26,13 @@ class Config:
     NEO4J_DATABASE = os.getenv("NEO4J_DATABASE", "neo4j")
     
     # LLM Provider Configuration
-    # DeepSeek (default - 87% cost savings)
+    # DeepSeek (default)
     DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+    DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
     DEEPSEEK_BASE_URL = "https://api.deepseek.com"
     
-    # OpenAI (fallback/alternative)
+    # OpenAI (explicit opt-in)
+    OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
     OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
     
     # Model selection

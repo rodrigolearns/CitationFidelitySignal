@@ -1,706 +1,508 @@
-"""Neo4j client for fetching citation qualification data."""
+"""Queries and review operations for the local citation graph."""
+
+from __future__ import annotations
+
 import json
-from typing import List, Dict, Optional
+from collections import Counter
+from datetime import UTC, datetime
+
 from neo4j import GraphDatabase
+
+from elife_graph_builder.config import Config
+from elife_graph_builder.verification import (
+    COMPLETED,
+    IMPACT_CATEGORIES,
+    determination_for,
+    effective_classification,
+    parse_contexts,
+)
+
+PRIORITY = {"MISREPRESENTATION": 3, "NEEDS_REVIEW": 2, "ACCURATE": 1}
+
+
+class ReviewConflict(Exception):
+    """The selected reference or stored version is ambiguous."""
+
+
+class InvalidContexts(Exception):
+    """The saved citation data cannot be read safely."""
+
+
+def _contexts(raw: str | None) -> list[dict]:
+    if raw is None:
+        return []
+    contexts = parse_contexts(raw)
+    if contexts is None:
+        raise InvalidContexts
+    return contexts
+
+
+def _public_context(context: dict) -> dict:
+    """Redact historical provider errors and remove their copied verdicts on read only."""
+    saved = context.get("second_round")
+    outcome = determination_for(saved)
+    if outcome is None or outcome in COMPLETED:
+        return context
+
+    saved = saved if isinstance(saved, dict) else {}
+    message = "Check failed" if outcome == "FAILED" else "Check skipped"
+    return {
+        **context,
+        "second_round": {
+            "determination": outcome,
+            "category": None,
+            "confidence": None,
+            "recommendation": None,
+            "justification": message,
+            "user_overview": message,
+            "failure_history": saved.get("failure_history", []),
+            "classified_at": saved.get("classified_at"),
+            "enhanced_evidence": saved.get("enhanced_evidence", []),
+        },
+    }
+
+
+def _summary(contexts: list[dict]) -> dict | None:
+    outcomes = Counter(determination_for(c.get("second_round")) for c in contexts)
+    if outcomes[None] == len(contexts):
+        return None
+
+    completed = []
+    for context in contexts:
+        check = context.get("second_round")
+        if determination_for(check) in COMPLETED:
+            completed.append(
+                {
+                    "instance_id": context.get("instance_id"),
+                    "section": context.get("section"),
+                    **{
+                        k: check.get(k)
+                        for k in (
+                            "category",
+                            "recommendation",
+                            "determination",
+                            "confidence",
+                            "user_overview",
+                        )
+                    },
+                }
+            )
+
+    def priority(item):
+        confidence = item["confidence"]
+        return (
+            PRIORITY.get(item["recommendation"], 0),
+            -confidence if isinstance(confidence, (int, float)) else 0,
+        )
+
+    worst = max(completed, key=priority, default={})
+    recommendations = Counter(c["recommendation"] for c in completed)
+    return {
+        "has_second_round": bool(completed),
+        "total_contexts": len(contexts),
+        "contexts_with_second_round": len(completed),
+        "worst_recommendation": worst.get("recommendation"),
+        "worst_category": worst.get("category"),
+        "worst_instance_id": worst.get("instance_id"),
+        "worst_section": worst.get("section"),
+        "worst_user_overview": worst.get("user_overview"),
+        "worst_confidence": worst.get("confidence"),
+        "accurate_count": recommendations["ACCURATE"],
+        "needs_review_count": recommendations["NEEDS_REVIEW"],
+        "misrepresentation_count": recommendations["MISREPRESENTATION"],
+        "confirmed_count": outcomes["CONFIRMED"],
+        "corrected_count": outcomes["CORRECTED"],
+        "failed_count": outcomes["FAILED"],
+        "skipped_count": outcomes["SKIPPED"],
+        "all_second_round": completed,
+    }
+
+
+def _citation(record) -> dict:
+    citation = dict(record)
+    raw = citation.pop("contexts_json")
+    try:
+        contexts = _contexts(raw)
+    except InvalidContexts:
+        contexts = []
+        citation["data_error"] = "Could not read the stored citation contexts."
+
+    first = (contexts[0].get("classification") or {}) if contexts else {}
+    category = first.get("category") if isinstance(first, dict) else None
+    if not category and contexts and not any(c.get("evidence_segments") for c in contexts):
+        category = "INCOMPLETE_REFERENCE_DATA"
+
+    summary = _summary(contexts)
+    outcome = None
+    if summary:
+        # Keep the original aggregate convention, but never invent confirmation.
+        for value in ("CORRECTED", "CONFIRMED", "FAILED", "SKIPPED"):
+            if summary[value.lower() + "_count"]:
+                outcome = value
+                break
+
+    return {
+        **citation,
+        "classified": bool(citation.get("classified")),
+        "classification": category,
+        "manually_reviewed": bool(contexts)
+        and all(
+            isinstance(c.get("classification"), dict)
+            and c["classification"].get("manually_reviewed")
+            for c in contexts
+        ),
+        "second_round_classification": summary and summary["worst_category"],
+        "second_round_determination": outcome,
+        "second_round_recommendation": summary and summary["worst_recommendation"],
+        "second_round_summary": summary,
+    }
+
+
+# A paper can have several bibliography entries for the same source. Never
+# update all of them when a client omits the optional reference ID.
+_REFERENCE = """
+    MATCH (source:Article {article_id: $source_id})-[c:CITES]->(target:Article {article_id: $target_id})
+    WHERE c.qualified = true AND ($reference_id IS NULL OR c.reference_id = $reference_id)
+"""
+
+
+def _unique_reference(result):
+    rows = list(result)
+    if len(rows) > 1:
+        raise ReviewConflict("Several references match. Select a reference_id.")
+    return rows[0] if rows else None
 
 
 class Neo4jClient:
-    """Client for querying Neo4j citation data."""
-    
-    def __init__(self, uri: str = "bolt://localhost:7687", 
-                 user: str = "neo4j", 
-                 password: str = "elifecitations2024"):
-        self.driver = GraphDatabase.driver(uri, auth=(user, password))
-    
-    def close(self):
-        """Close the Neo4j driver."""
-        self.driver.close()
-    
-    def _aggregate_second_round_data(self, contexts: List[Dict]) -> Optional[Dict]:
-        """
-        Aggregate second-round classifications across all contexts.
-        
-        Returns the most concerning classification using priority hierarchy:
-        MISREPRESENTATION > NEEDS_REVIEW > ACCURATE
-        
-        Args:
-            contexts: List of citation context dictionaries
-            
-        Returns:
-            Dictionary with aggregated second-round data, or None if no second-round data exists
-        """
-        if not contexts:
-            return None
-        
-        # Collect all second-round classifications
-        second_round_contexts = []
-        for ctx in contexts:
-            if 'second_round' in ctx and ctx['second_round']:
-                second_round_contexts.append({
-                    'instance_id': ctx.get('instance_id'),
-                    'section': ctx.get('section'),
-                    'category': ctx['second_round'].get('category'),
-                    'recommendation': ctx['second_round'].get('recommendation', 'NEEDS_REVIEW'),
-                    'determination': ctx['second_round'].get('determination'),
-                    'confidence': ctx['second_round'].get('confidence', 0.0),
-                    'user_overview': ctx['second_round'].get('user_overview', '')
-                })
-        
-        if not second_round_contexts:
-            return None
-        
-        # Define priority order (higher number = more concerning)
-        recommendation_priority = {
-            'MISREPRESENTATION': 3,
-            'NEEDS_REVIEW': 2,
-            'ACCURATE': 1
-        }
-        
-        # Find worst-case classification
-        worst_context = max(
-            second_round_contexts,
-            key=lambda c: (
-                recommendation_priority.get(c['recommendation'], 0),
-                -c['confidence']  # Lower confidence = more concerning (secondary sort)
-            )
+    """Use the same graph as the research workflows."""
+
+    def __init__(self, uri=None, user=None, password=None, database=None):
+        self.database = database or Config.NEO4J_DATABASE
+        self.driver = GraphDatabase.driver(
+            uri or Config.NEO4J_URI,
+            auth=(
+                user or Config.NEO4J_USER,
+                Config.NEO4J_PASSWORD if password is None else password,
+            ),
+            connection_timeout=5,
         )
-        
-        # Count by recommendation
-        accurate_count = sum(1 for c in second_round_contexts if c['recommendation'] == 'ACCURATE')
-        needs_review_count = sum(1 for c in second_round_contexts if c['recommendation'] == 'NEEDS_REVIEW')
-        misrepresentation_count = sum(1 for c in second_round_contexts if c['recommendation'] == 'MISREPRESENTATION')
-        
-        # Count by determination
-        confirmed_count = sum(1 for c in second_round_contexts if c['determination'] == 'CONFIRMED')
-        corrected_count = sum(1 for c in second_round_contexts if c['determination'] == 'CORRECTED')
-        
-        return {
-            'has_second_round': True,
-            'total_contexts': len(contexts),
-            'contexts_with_second_round': len(second_round_contexts),
-            
-            # Worst case (most concerning)
-            'worst_recommendation': worst_context['recommendation'],
-            'worst_category': worst_context['category'],
-            'worst_instance_id': worst_context['instance_id'],
-            'worst_section': worst_context['section'],
-            'worst_user_overview': worst_context['user_overview'],
-            'worst_confidence': worst_context['confidence'],
-            
-            # Counts by recommendation
-            'accurate_count': accurate_count,
-            'needs_review_count': needs_review_count,
-            'misrepresentation_count': misrepresentation_count,
-            
-            # Counts by determination
-            'confirmed_count': confirmed_count,
-            'corrected_count': corrected_count,
-            
-            # All contexts for detail view
-            'all_second_round': second_round_contexts
-        }
-    
-    def get_qualified_citations(self) -> List[Dict]:
-        """
-        Get all qualified citations with metadata and classifications.
-        
-        Returns:
-            List of citation dictionaries with source/target metadata and classifications.
-        """
-        with self.driver.session() as session:
-            result = session.run("""
+
+    def close(self):
+        self.driver.close()
+
+    def check_connection(self):
+        with self.driver.session(database=self.database) as session:
+            session.run("RETURN 1").consume()
+
+    def get_stats(self) -> dict:
+        with self.driver.session(database=self.database) as session:
+            return dict(
+                session.run("""
+                MATCH ()-[c:CITES]->() WHERE c.qualified = true
+                RETURN count(c) AS qualified_citations,
+                       sum(c.context_count) AS total_contexts,
+                       count(CASE WHEN c.classified = true THEN 1 END) AS classified_citations
+            """).single()
+            )
+
+    def get_qualified_citations(self) -> list[dict]:
+        with self.driver.session(database=self.database) as session:
+            records = session.run("""
                 MATCH (source:Article)-[c:CITES]->(target:Article)
                 WHERE c.qualified = true
-                RETURN 
-                    source.article_id as source_id,
-                    source.doi as source_doi,
-                    source.title as source_title,
-                    source.pub_year as source_year,
-                    source.authors as source_authors,
-                    target.article_id as target_id,
-                    target.doi as target_doi,
-                    target.title as target_title,
-                    target.pub_year as target_year,
-                    target.authors as target_authors,
-                    c.reference_id as reference_id,
-                    c.context_count as context_count,
-                    c.qualified_at as qualified_at,
-                    c.classified as classified,
-                    c.citation_contexts_json as contexts_json
-                ORDER BY c.qualified_at DESC
+                RETURN source.article_id AS source_id, source.doi AS source_doi,
+                       source.title AS source_title, source.pub_year AS source_year,
+                       source.authors AS source_authors,
+                       target.article_id AS target_id, target.doi AS target_doi,
+                       target.title AS target_title, target.pub_year AS target_year,
+                       target.authors AS target_authors,
+                       c.reference_id AS reference_id, c.context_count AS context_count,
+                       toString(c.qualified_at) AS qualified_at, c.classified AS classified,
+                       c.citation_contexts_json AS contexts_json
+                ORDER BY c.qualified_at DESC, source_id, target_id, reference_id
             """)
-            
-            citations = []
-            for record in result:
-                # Extract classification data from contexts
-                classification = None
-                second_round_classification = None
-                second_round_determination = None
-                second_round_recommendation = None
-                manually_reviewed = False
-                second_round_summary = None
-                
-                if record["contexts_json"]:
-                    try:
-                        contexts = json.loads(record["contexts_json"])
-                        if contexts and len(contexts) > 0:
-                            # Check if this citation has evidence
-                            has_evidence = any(
-                                ctx.get('evidence_segments') and len(ctx.get('evidence_segments', [])) > 0
-                                for ctx in contexts
-                            )
-                            
-                            if not has_evidence:
-                                # Mark as INCOMPLETE_REFERENCE_DATA if no evidence found
-                                classification = "INCOMPLETE_REFERENCE_DATA"
-                            else:
-                                # Use first context's classification as primary (backward compatibility)
-                                first_ctx = contexts[0]
-                                if 'classification' in first_ctx and first_ctx['classification']:
-                                    classification = first_ctx['classification'].get('category')
-                                    manually_reviewed = first_ctx['classification'].get('manually_reviewed', False)
-                                
-                                # NEW: Aggregate second-round data across ALL contexts
-                                second_round_summary = self._aggregate_second_round_data(contexts)
-                                
-                                if second_round_summary:
-                                    # Set backward-compatible fields to worst case
-                                    second_round_classification = second_round_summary['worst_category']
-                                    second_round_recommendation = second_round_summary['worst_recommendation']
-                                    # Overall determination: CORRECTED if any were corrected
-                                    second_round_determination = (
-                                        'CORRECTED' if second_round_summary['corrected_count'] > 0 else 'CONFIRMED'
-                                    )
-                    except Exception as e:
-                        print(f"Error parsing contexts: {e}")
-                
-                citation_data = {
-                    "source_id": record["source_id"],
-                    "source_doi": record["source_doi"],
-                    "source_title": record["source_title"],
-                    "source_year": record["source_year"],
-                    "source_authors": record["source_authors"],
-                    "target_id": record["target_id"],
-                    "target_doi": record["target_doi"],
-                    "target_title": record["target_title"],
-                    "target_year": record["target_year"],
-                    "target_authors": record["target_authors"],
-                    "reference_id": record["reference_id"],
-                    "context_count": record["context_count"],
-                    "qualified_at": str(record["qualified_at"]) if record["qualified_at"] else None,
-                    "classified": bool(record.get("classified")),
-                    "classification": classification,
-                    "second_round_classification": second_round_classification,
-                    "second_round_determination": second_round_determination,
-                    "second_round_recommendation": second_round_recommendation,
-                    "manually_reviewed": manually_reviewed,
-                    "second_round_summary": second_round_summary
-                }
-                
-                citations.append(citation_data)
-            
-            return citations
-    
-    def get_citation_detail(self, source_id: str, target_id: str) -> Optional[Dict]:
-        """
-        Get detailed citation data including contexts and evidence.
-        
-        Args:
-            source_id: Source article ID
-            target_id: Target article ID
-            
-        Returns:
-            Dictionary with full citation data including contexts and evidence segments.
-        """
-        with self.driver.session() as session:
-            result = session.run("""
-                MATCH (source:Article)-[c:CITES]->(target:Article)
-                WHERE source.article_id = $source_id 
-                  AND target.article_id = $target_id
-                  AND c.qualified = true
-                RETURN 
-                    source.article_id as source_id,
-                    source.doi as source_doi,
-                    source.title as source_title,
-                    source.pub_date as source_date,
-                    target.article_id as target_id,
-                    target.doi as target_doi,
-                    target.title as target_title,
-                    target.pub_date as target_date,
-                    c.reference_id as reference_id,
-                    c.context_count as context_count,
-                    c.citation_contexts_json as contexts_json,
-                    c.qualified_at as qualified_at
-                LIMIT 1
-            """, source_id=source_id, target_id=target_id)
-            
-            record = result.single()
-            if not record:
-                return None
-            
-            # Parse the JSON string containing contexts and evidence
-            contexts_data = []
-            second_round_summary = None
-            
-            if record["contexts_json"]:
-                try:
-                    contexts_data = json.loads(record["contexts_json"])
-                    # Generate second-round summary if contexts have second-round data
-                    if contexts_data:
-                        second_round_summary = self._aggregate_second_round_data(contexts_data)
-                except json.JSONDecodeError:
-                    contexts_data = []
-            
-            return {
-                "source": {
-                    "id": record["source_id"],
-                    "doi": record["source_doi"],
-                    "title": record["source_title"],
-                    "date": record["source_date"]
-                },
-                "target": {
-                    "id": record["target_id"],
-                    "doi": record["target_doi"],
-                    "title": record["target_title"],
-                    "date": record["target_date"]
-                },
-                "reference_id": record["reference_id"],
-                "context_count": record["context_count"],
-                "contexts": contexts_data,
-                "qualified_at": str(record["qualified_at"]) if record["qualified_at"] else None,
-                "second_round_summary": second_round_summary
-            }
-    
-    def get_stats(self) -> Dict:
-        """Get overall statistics."""
-        with self.driver.session() as session:
-            result = session.run("""
-                MATCH ()-[c:CITES]->()
-                WHERE c.qualified = true
-                RETURN 
-                    count(c) as qualified_citations,
-                    sum(c.context_count) as total_contexts
-            """)
-            
-            record = result.single()
-            
-            # Get classification stats
-            class_result = session.run("""
-                MATCH ()-[c:CITES]->()
-                WHERE c.classified = true
-                RETURN count(c) as classified_count
-            """)
-            class_record = class_result.single()
-            
-            return {
-                "qualified_citations": record["qualified_citations"],
-                "total_contexts": record["total_contexts"],
-                "classified_citations": class_record["classified_count"] if class_record else 0
-            }
-    
-    def update_review_status(
-        self,
-        source_id: str,
-        target_id: str,
-        reviewed: bool
-    ) -> bool:
-        """Update manual review status for a citation."""
-        with self.driver.session() as session:
-            # Load current contexts
-            result = session.run("""
-                MATCH (source:Article {article_id: $source_id})
-                      -[c:CITES]->
-                      (target:Article {article_id: $target_id})
-                RETURN c.citation_contexts_json as contexts_json
-            """, source_id=source_id, target_id=target_id)
-            
-            record = result.single()
-            if not record or not record['contexts_json']:
-                return False
-            
-            # Parse and update
-            contexts = json.loads(record['contexts_json'])
-            for ctx in contexts:
-                if 'classification' not in ctx:
-                    ctx['classification'] = {}
-                ctx['classification']['manually_reviewed'] = reviewed
-            
-            # Save back
-            session.run("""
-                MATCH (source:Article {article_id: $source_id})
-                      -[c:CITES]->
-                      (target:Article {article_id: $target_id})
-                SET c.citation_contexts_json = $contexts_json
-            """, 
-                source_id=source_id,
-                target_id=target_id,
-                contexts_json=json.dumps(contexts)
-            )
-            
-            return True
-    
-    def update_user_classification(
-        self,
-        source_id: str,
-        target_id: str,
-        instance_id: int,
-        user_classification: str
-    ) -> bool:
-        """Update user's classification override for a specific context."""
-        with self.driver.session() as session:
-            result = session.run("""
-                MATCH (source:Article {article_id: $source_id})
-                      -[c:CITES]->
-                      (target:Article {article_id: $target_id})
-                RETURN c.citation_contexts_json as contexts_json
-            """, source_id=source_id, target_id=target_id)
-            
-            record = result.single()
-            if not record or not record['contexts_json']:
-                return False
-            
-            contexts = json.loads(record['contexts_json'])
-            for ctx in contexts:
-                if ctx.get('instance_id') == instance_id:
-                    if 'classification' not in ctx:
-                        ctx['classification'] = {}
-                    ctx['classification']['user_classification'] = user_classification
-                    break
-            
-            session.run("""
-                MATCH (source:Article {article_id: $source_id})
-                      -[c:CITES]->
-                      (target:Article {article_id: $target_id})
-                SET c.citation_contexts_json = $contexts_json
+            return [_citation(row) for row in records]
+
+    def get_citation_detail(self, source_id, target_id, reference_id=None) -> dict | None:
+        with self.driver.session(database=self.database) as session:
+            record = _unique_reference(
+                session.run(
+                    _REFERENCE
+                    + """
+                RETURN source {id: source.article_id, .doi, .title, .authors, year: source.pub_year,
+                               date: coalesce(toString(source.pub_date), toString(source.pub_year))} AS source,
+                       target {id: target.article_id, .doi, .title, .authors, year: target.pub_year,
+                               date: coalesce(toString(target.pub_date), toString(target.pub_year))} AS target,
+                       c.reference_id AS reference_id, c.context_count AS context_count,
+                       c.citation_contexts_json AS contexts_json, toString(c.qualified_at) AS qualified_at
+                LIMIT 2
             """,
-                source_id=source_id,
-                target_id=target_id,
-                contexts_json=json.dumps(contexts)
-            )
-            
-            return True
-    
-    def update_user_comment(
-        self,
-        source_id: str,
-        target_id: str,
-        instance_id: int,
-        comment: str
-    ) -> bool:
-        """Update user's comment for a specific context."""
-        with self.driver.session() as session:
-            result = session.run("""
-                MATCH (source:Article {article_id: $source_id})
-                      -[c:CITES]->
-                      (target:Article {article_id: $target_id})
-                RETURN c.citation_contexts_json as contexts_json
-            """, source_id=source_id, target_id=target_id)
-            
-            record = result.single()
-            if not record or not record['contexts_json']:
-                return False
-            
-            contexts = json.loads(record['contexts_json'])
-            for ctx in contexts:
-                if ctx.get('instance_id') == instance_id:
-                    if 'classification' not in ctx:
-                        ctx['classification'] = {}
-                    ctx['classification']['user_comment'] = comment
-                    break
-            
-            session.run("""
-                MATCH (source:Article {article_id: $source_id})
-                      -[c:CITES]->
-                      (target:Article {article_id: $target_id})
-                SET c.citation_contexts_json = $contexts_json
-            """,
-                source_id=source_id,
-                target_id=target_id,
-                contexts_json=json.dumps(contexts)
-            )
-            
-            return True
-    
-    def get_problematic_papers(self) -> List[Dict]:
-        """
-        Get list of papers with multiple problematic citations.
-        
-        Returns:
-            List of papers sorted by number of problematic citations, 
-            including Workflow 5 impact assessment status.
-        """
-        with self.driver.session() as session:
-            result = session.run("""
-                MATCH (source:Article)-[c:CITES]->(target:Article)
-                WHERE c.qualified = true AND c.citation_contexts_json IS NOT NULL
-                RETURN source.article_id as article_id,
-                       source.title as title,
-                       source.doi as doi,
-                       source.authors as authors,
-                       source.impact_classification as impact_classification,
-                       c.citation_contexts_json as contexts_json
-            """)
-            
-            # Count problematic citations per paper
-            from collections import Counter
-            problematic_counts = Counter()
-            paper_details = {}
-            
-            for record in result:
-                article_id = record['article_id']
-                contexts = json.loads(record['contexts_json'])
-                
-                # Count NOT_SUBSTANTIATE, CONTRADICT, MISQUOTE
-                problematic = 0
-                for context in contexts:
-                    if context.get('classification'):
-                        classif = context['classification']
-                        if isinstance(classif, dict):
-                            category = classif.get('category', '')
-                            if category in ['NOT_SUBSTANTIATE', 'CONTRADICT', 'MISQUOTE']:
-                                problematic += 1
-                
-                if problematic > 0:
-                    problematic_counts[article_id] += problematic
-                    if article_id not in paper_details:
-                        paper_details[article_id] = {
-                            'article_id': article_id,
-                            'title': record['title'],
-                            'doi': record['doi'],
-                            'authors': record['authors'][:3] if record['authors'] else [],  # First 3 authors
-                            'problematic_count': 0,
-                            'impact_assessment': record.get('impact_classification') or 'NOT_PERFORMED'
-                        }
-                    paper_details[article_id]['problematic_count'] += problematic
-            
-            # Filter for repeat offenders (≥2 problematic citations) and sort
-            problematic_papers = [
-                paper_details[pid] 
-                for pid, count in problematic_counts.items() 
-                if count >= 2
-            ]
-            
-            # Sort by impact assessment (more damning first), then by problematic count
-            impact_priority = {
-                'CRITICAL_CONCERN': 0,
-                'MODERATE_CONCERN': 1,
-                'MINOR_CONCERN': 2,
-                'FALSE_ALARM': 3,
-                'NOT_PERFORMED': 4
-            }
-            
-            problematic_papers.sort(
-                key=lambda x: (
-                    impact_priority.get(x['impact_assessment'], 5),  # Unknown assessments go last
-                    -x['problematic_count']  # Higher problematic count first within category
+                    source_id=source_id,
+                    target_id=target_id,
+                    reference_id=reference_id,
                 )
             )
-            
-            return problematic_papers
-    
-    # ============================================================================
-    # Workflow 5: Impact Assessment Methods
-    # ============================================================================
-    
-    def get_problematic_paper_detail(self, article_id: str) -> Optional[Dict]:
-        """
-        Get detailed information about a problematic paper.
-        
-        Args:
-            article_id: Article ID of the problematic citing paper
-        
-        Returns:
-            Dict with paper metadata, all citations, and impact analysis (if available)
-        """
-        with self.driver.session() as session:
-            # Get paper metadata (including both classic and NEO analyses)
-            result = session.run("""
-                MATCH (a:Article {article_id: $article_id})
-                RETURN a.title as title,
-                       a.doi as doi,
-                       a.authors as authors,
-                       a.pub_year as pub_year,
-                       a.impact_analysis_json as impact_analysis,
-                       a.impact_classification as impact_classification,
-                       a.analyzed_at as analyzed_at,
-                       a.neo_impact_analysis_json as neo_impact_analysis,
-                       a.neo_impact_classification as neo_impact_classification,
-                       a.neo_analyzed_at as neo_analyzed_at,
-                       a.neo_reviewer_notes as neo_reviewer_notes
-            """, article_id=article_id)
-            
-            record = result.single()
             if not record:
                 return None
-            
-            paper_metadata = {
-                'article_id': article_id,
-                'title': record['title'],
-                'doi': record['doi'],
-                'authors': record['authors'] or [],
-                'pub_year': record['pub_year'],
-                # Classic Workflow 5
-                'impact_analysis': json.loads(record['impact_analysis']) if record['impact_analysis'] else None,
-                'impact_classification': record['impact_classification'],
-                'analyzed_at': record['analyzed_at'],
-                # NEO Workflow 5
-                'neo_impact_analysis': json.loads(record['neo_impact_analysis']) if record['neo_impact_analysis'] else None,
-                'neo_impact_classification': record['neo_impact_classification'],
-                'neo_analyzed_at': record['neo_analyzed_at'],
-                'neo_reviewer_notes': record.get('neo_reviewer_notes', '')
-            }
-            
-            # Get all problematic citations
-            result = session.run("""
-                MATCH (source:Article {article_id: $article_id})-[c:CITES]->(target:Article)
+            detail = dict(record)
+            contexts = _contexts(detail.pop("contexts_json"))
+            detail["contexts"] = [_public_context(c) for c in contexts]
+            detail["second_round_summary"] = _summary(contexts)
+            return detail
+
+    def _update_review(self, source_id, target_id, reference_id, instance_id, **fields):
+        def update(tx):
+            row = _unique_reference(
+                tx.run(
+                    _REFERENCE
+                    + """
+                RETURN elementId(c) AS edge_id, c.citation_contexts_json AS original LIMIT 2
+            """,
+                    source_id=source_id,
+                    target_id=target_id,
+                    reference_id=reference_id,
+                )
+            )
+            if not row:
+                return False
+            contexts = _contexts(row["original"])
+            selected = [
+                c for c in contexts if instance_id is None or c.get("instance_id") == instance_id
+            ]
+            if not selected:
+                return False
+            if instance_id is not None and len(selected) != 1:
+                raise ReviewConflict("Several contexts share this instance ID.")
+            for context in selected:
+                classification = context.get("classification")
+                if classification is None:
+                    classification = context["classification"] = {}
+                if not isinstance(classification, dict):
+                    raise InvalidContexts
+                classification.update(fields)
+
+            # The SET expression depends directly on the property it updates.
+            # Neo4j locks it before evaluating the comparison, avoiding lost edits.
+            result = tx.run(
+                """
+                MATCH ()-[c:CITES]->() WHERE elementId(c) = $edge_id
+                SET c.citation_contexts_json = CASE WHEN c.citation_contexts_json = $original
+                    THEN $updated ELSE c.citation_contexts_json END
+                RETURN c.citation_contexts_json = $updated AS saved
+            """,
+                edge_id=row["edge_id"],
+                original=row["original"],
+                updated=json.dumps(contexts),
+            ).single()
+            if not result or not result["saved"]:
+                raise ReviewConflict("The citation changed. Reload it before saving.")
+            return True
+
+        with self.driver.session(database=self.database) as session:
+            return session.execute_write(update)
+
+    def update_review_status(self, source_id, target_id, reviewed, reference_id=None):
+        return self._update_review(
+            source_id, target_id, reference_id, None, manually_reviewed=reviewed
+        )
+
+    def update_user_classification(
+        self, source_id, target_id, instance_id, user_classification, reference_id=None
+    ):
+        return self._update_review(
+            source_id,
+            target_id,
+            reference_id,
+            instance_id,
+            user_classification=user_classification,
+        )
+
+    def save_review(self, source_id, target_id, instance_id, classification, comment, reference_id=None):
+        """Apply the two fields of a manual review in the same graph transaction."""
+        return self._update_review(
+            source_id, target_id, reference_id, instance_id,
+            user_classification=classification, user_comment=comment,
+        )
+
+    def update_user_comment(self, source_id, target_id, instance_id, comment, reference_id=None):
+        return self._update_review(
+            source_id, target_id, reference_id, instance_id, user_comment=comment
+        )
+
+    def get_problematic_papers(self) -> list[dict]:
+        """Papers with at least two flagged contexts, using the latest valid labels."""
+        papers = {}
+        with self.driver.session(database=self.database) as session:
+            records = session.run("""
+                MATCH (source:Article)-[c:CITES]->(:Article)
+                WHERE c.qualified = true AND c.citation_contexts_json IS NOT NULL
+                RETURN source.article_id AS article_id, source.title AS title, source.doi AS doi,
+                       source.authors AS authors, source.impact_classification AS impact_classification,
+                       c.citation_contexts_json AS contexts_json
+            """)
+            for record in records:
+                try:
+                    contexts = _contexts(record["contexts_json"])
+                except InvalidContexts:
+                    # An unreadable edge is still surfaced in the citation list.
+                    continue
+                count = sum(
+                    effective_classification(c).get("category") in IMPACT_CATEGORIES
+                    for c in contexts
+                )
+                if count:
+                    paper = papers.setdefault(
+                        record["article_id"],
+                        {
+                            "article_id": record["article_id"],
+                            "title": record["title"],
+                            "doi": record["doi"],
+                            "authors": (record["authors"] or [])[:3],
+                            "problematic_count": 0,
+                            "impact_assessment": record["impact_classification"] or "NOT_PERFORMED",
+                        },
+                    )
+                    paper["problematic_count"] += count
+        severity = {
+            "CRITICAL_CONCERN": 0,
+            "MODERATE_CONCERN": 1,
+            "MINOR_CONCERN": 2,
+            "FALSE_ALARM": 3,
+        }
+        return sorted(
+            (paper for paper in papers.values() if paper["problematic_count"] >= 2),
+            key=lambda p: (
+                severity.get(p["impact_assessment"], 4),
+                -p["problematic_count"],
+                p["article_id"],
+            ),
+        )
+
+    def _paper_contexts(self, article_id):
+        with self.driver.session(database=self.database) as session:
+            records = session.run(
+                """
+                MATCH (:Article {article_id: $article_id})-[c:CITES]->(target:Article)
                 WHERE c.qualified = true
-                RETURN target.article_id as target_id,
-                       target.title as target_title,
-                       target.doi as target_doi,
-                       target.authors as target_authors,
-                       target.pub_year as target_year,
-                       c.citation_contexts_json as contexts_json,
-                       c.context_count as context_count
-                ORDER BY target.article_id
-            """, article_id=article_id)
-            
-            problematic_citations = []
-            
-            for record in result:
-                contexts = json.loads(record['contexts_json']) if record['contexts_json'] else []
-                
-                # Extract problematic contexts and flatten them
-                for ctx in contexts:
-                    classification_data = ctx.get('classification', {})
-                    classification = classification_data.get('category', 'UNKNOWN')
-                    
-                    # Only include problematic classifications
-                    if classification in ['NOT_SUBSTANTIATE', 'CONTRADICT', 'OVERSIMPLIFY', 'MISQUOTE']:
-                        problematic_citations.append({
-                            'target_id': record['target_id'],
-                            'target_title': record['target_title'],
-                            'target_doi': record['target_doi'],
-                            'target_authors': record['target_authors'],
-                            'target_year': record['target_year'],
-                            'classification': classification,
-                            'context': ctx.get('context_text', 'No context available'),
-                            'justification': classification_data.get('justification', 'No justification provided'),
-                            'second_round': ctx.get('second_round', {})
-                        })
-            
-            paper_metadata['problematic_citations'] = problematic_citations
-            
-            return paper_metadata
-    
-    def store_impact_analysis(
-        self,
-        article_id: str,
-        analysis: Dict
-    ) -> bool:
-        """
-        Store Workflow 5 impact analysis results in Neo4j.
-        
-        Args:
-            article_id: Article ID
-            analysis: ProblematicPaperAnalysis dict
-        
-        Returns:
-            True if successful
-        """
-        with self.driver.session() as session:
-            from datetime import datetime
-            
-            session.run("""
-                MATCH (a:Article {article_id: $article_id})
-                SET a.impact_analysis_json = $analysis_json,
-                    a.impact_classification = $classification,
-                    a.analyzed_at = datetime($timestamp)
+                RETURN target.article_id AS target_id, target.title AS target_title,
+                       target.doi AS target_doi, target.authors AS target_authors,
+                       target.pub_year AS target_year, c.reference_id AS reference_id,
+                       c.citation_contexts_json AS contexts_json
+                ORDER BY target_id, reference_id
             """,
                 article_id=article_id,
-                analysis_json=json.dumps(analysis),
-                classification=analysis.get('overall_classification', 'UNKNOWN'),
-                timestamp=datetime.now().isoformat()
             )
-            
-            return True
-    
+            for record in records:
+                target = dict(record)
+                for context in _contexts(target.pop("contexts_json")):
+                    yield target, context, effective_classification(context)
+
+    def get_problematic_paper_detail(self, article_id: str) -> dict | None:
+        with self.driver.session(database=self.database) as session:
+            record = session.run(
+                """
+                MATCH (a:Article {article_id: $article_id})
+                RETURN a.article_id AS article_id, a.title AS title, a.doi AS doi,
+                       coalesce(a.authors, []) AS authors, a.pub_year AS pub_year,
+                       a.impact_analysis_json AS impact_analysis,
+                       a.impact_classification AS impact_classification,
+                       toString(a.analyzed_at) AS analyzed_at,
+                       a.neo_impact_analysis_json AS neo_impact_analysis,
+                       a.neo_impact_classification AS neo_impact_classification,
+                       toString(a.neo_analyzed_at) AS neo_analyzed_at,
+                       coalesce(a.neo_reviewer_notes, '') AS neo_reviewer_notes
+            """,
+                article_id=article_id,
+            ).single()
+        if not record:
+            return None
+        paper = dict(record)
+        for key in ("impact_analysis", "neo_impact_analysis"):
+            if paper[key]:
+                paper[key] = json.loads(paper[key])
+        paper["problematic_citations"] = [
+            {
+                **target,
+                "instance_id": context.get("instance_id"),
+                "classification": assessment["category"],
+                "context": context.get("context_text", ""),
+                "justification": assessment.get("justification", ""),
+                "second_round": context.get("second_round") or {},
+            }
+            for target, context, assessment in self._paper_contexts(article_id)
+            if assessment.get("category") in IMPACT_CATEGORIES
+        ]
+        return paper
+
+    def get_analysis_contexts(self, article_id: str) -> list[dict]:
+        """Format assessed contexts for the reference-centric workflow, omitting reviewer notes."""
+        levels = {
+            "CONTRADICT": "HIGH_CONCERN",
+            "MISQUOTE": "HIGH_CONCERN",
+            "NOT_SUBSTANTIATE": "MODERATE_CONCERN",
+            "OVERSIMPLIFY": "MODERATE_CONCERN",
+            "IRRELEVANT": "MINOR_CONCERN",
+            "SUPPORT": "FALSE_ALARM",
+            "LEGITIMATE": "FALSE_ALARM",
+        }
+        contexts = []
+        for target, context, assessment in self._paper_contexts(article_id):
+            level = levels.get(assessment.get("category"))
+            if level:
+                contexts.append(
+                    {
+                        "citing_article_id": article_id,
+                        "target_article_id": target["target_id"],
+                        "section_name": context.get("section")
+                        or context.get("section_name")
+                        or "Unknown",
+                        "context_text": context.get("context_text", ""),
+                        "in_text_citation": context.get("in_text_citation", ""),
+                        "classification": level,
+                        "reasoning": assessment.get("justification", ""),
+                    }
+                )
+        return contexts
+
+    def _update_paper(self, article_id, properties):
+        with self.driver.session(database=self.database) as session:
+            record = session.run(
+                """
+                MATCH (a:Article {article_id: $article_id})
+                SET a += $properties
+                RETURN count(a) AS updated
+            """,
+                article_id=article_id,
+                properties=properties,
+            ).single()
+            return record["updated"] == 1
+
+    def store_impact_analysis(self, article_id: str, analysis: dict) -> bool:
+        return self._update_paper(
+            article_id,
+            {
+                "impact_analysis_json": json.dumps(analysis),
+                "impact_classification": analysis["overall_classification"],
+                "analyzed_at": datetime.now(UTC),
+            },
+        )
+
     def save_neo_impact_analysis(self, article_id: str, analysis: dict) -> bool:
-        """
-        Store NeoWorkflow 5 impact analysis results in Neo4j (separate from classic).
-        
-        Args:
-            article_id: Article ID
-            analysis: NEO analysis dict with reference_analyses and synthesis
-        
-        Returns:
-            True if successful
-        """
-        with self.driver.session() as session:
-            from datetime import datetime
-            
-            session.run("""
-                MATCH (a:Article {article_id: $article_id})
-                SET a.neo_impact_analysis_json = $analysis_json,
-                    a.neo_impact_classification = $classification,
-                    a.neo_analyzed_at = datetime($timestamp),
-                    a.neo_reviewer_notes = COALESCE(a.neo_reviewer_notes, $default_notes)
-            """,
-                article_id=article_id,
-                analysis_json=json.dumps(analysis),
-                classification=analysis.get('synthesis', {}).get('overall_classification', 'NOT_PERFORMED'),
-                timestamp=datetime.now().isoformat(),
-                default_notes=""
-            )
-            
-            return True
-    
+        return self._update_paper(
+            article_id,
+            {
+                "neo_impact_analysis_json": json.dumps(analysis),
+                "neo_impact_classification": analysis["synthesis"]["overall_classification"],
+                "neo_analyzed_at": datetime.now(UTC),
+            },
+        )
+
     def update_neo_reviewer_notes(self, article_id: str, notes: str) -> bool:
-        """
-        Update reviewer notes for NEO analysis.
-        
-        Args:
-            article_id: Article ID
-            notes: Reviewer notes text
-        
-        Returns:
-            True if successful
-        """
-        with self.driver.session() as session:
-            session.run("""
-                MATCH (a:Article {article_id: $article_id})
-                SET a.neo_reviewer_notes = $notes
-            """,
-                article_id=article_id,
-                notes=notes
-            )
-            return True
-    
-    def get_papers_needing_analysis(self, limit: int = 10) -> List[str]:
-        """
-        Get article IDs of problematic papers that don't have impact analysis yet.
-        
-        Args:
-            limit: Maximum number of article IDs to return
-        
-        Returns:
-            List of article IDs
-        """
-        with self.driver.session() as session:
-            result = session.run("""
-                MATCH (a:Article)
-                WHERE a.impact_analysis_json IS NULL
-                  AND EXISTS {
-                    MATCH (a)-[c:CITES]->()
-                    WHERE c.qualified = true AND c.citation_contexts_json IS NOT NULL
-                    WITH c, c.citation_contexts_json as contexts_json
-                    WITH json.parse(contexts_json) as contexts
-                    UNWIND contexts as context
-                    WHERE context.classification.category IN ['NOT_SUBSTANTIATE', 'CONTRADICT', 'OVERSIMPLIFY', 'MISQUOTE']
-                    RETURN count(context) as problematic_count
-                    WHERE problematic_count >= 2
-                  }
-                RETURN a.article_id as article_id
-                LIMIT $limit
-            """, limit=limit)
-            
-            return [record['article_id'] for record in result]
+        return self._update_paper(article_id, {"neo_reviewer_notes": notes})
+
+    def get_papers_needing_analysis(self, limit: int = 10) -> list[str]:
+        return [
+            p["article_id"]
+            for p in self.get_problematic_papers()
+            if p["impact_assessment"] == "NOT_PERFORMED"
+        ][:limit]

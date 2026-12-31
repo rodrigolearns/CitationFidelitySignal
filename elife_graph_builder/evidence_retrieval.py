@@ -8,6 +8,7 @@ from .extractors.context_extractor import CitationContextExtractor
 from .retrievers.hybrid_retriever import HybridEvidenceRetriever
 from .graph.neo4j_importer import StreamingNeo4jImporter
 from .models import CitationContext
+from .utils.xml_cache import cached_xml
 
 logger = logging.getLogger(__name__)
 
@@ -27,9 +28,9 @@ class CitationQualificationPipeline:
     def __init__(
         self, 
         xml_cache_dir: str = "data/raw_xml",
-        neo4j_uri: str = "bolt://localhost:7687",
-        neo4j_user: str = "neo4j",
-        neo4j_password: str = "elifecitations2024",
+        neo4j_uri: str | None = None,
+        neo4j_user: str | None = None,
+        neo4j_password: str | None = None,
         similarity_threshold: float = 0.7
     ):
         """
@@ -100,10 +101,10 @@ class CitationQualificationPipeline:
                    target.article_id as target_id,
                    source.doi as source_doi,
                    target.doi as target_doi,
-                   source.pub_date as source_date,
+                   source.pub_year as source_date,
                    c.reference_id as ref_id,
                    c.citation_count as count
-            ORDER BY source.pub_date DESC
+            ORDER BY source.pub_year DESC, source_id, target_id, ref_id
         """
         
         if limit:
@@ -154,21 +155,10 @@ class CitationQualificationPipeline:
             if not search_dir.exists():
                 continue
             
-            # Try exact match first
-            xml_path = search_dir / f"elife-{article_id}.xml"
-            if xml_path.exists():
-                with open(xml_path, 'r', encoding='utf-8') as f:
-                    return f.read()
-            
-            # Try with version numbers (e.g., elife-12345-v1.xml)
-            version_files = list(search_dir.glob(f"elife-{article_id}-v*.xml"))
-            if version_files:
-                # Use the latest version (highest v number)
-                latest = sorted(version_files, reverse=True)[0]
-                logger.debug(f"Using versioned XML: {latest.name}")
-                with open(latest, 'r', encoding='utf-8') as f:
-                    return f.read()
-        
+            xml_path = cached_xml(search_dir, article_id)
+            if xml_path is not None:
+                return xml_path.read_text(encoding="utf-8")
+
         raise FileNotFoundError(
             f"Article XML not found: {article_id}. "
             f"Searched in: {', '.join(str(d) for d in search_dirs)}"
@@ -245,8 +235,7 @@ class CitationQualificationPipeline:
                 
                 logger.info(
                     f"  Instance {context.instance_id}: "
-                    f"{len(evidence_segments)} evidence segments "
-                    f"(similarity >= {min_similarity})"
+                    f"{len(evidence_segments)} evidence segments"
                 )
             
             return contexts
@@ -338,7 +327,7 @@ class CitationQualificationPipeline:
                     
                     # Check if this was incomplete reference data
                     if all(not ctx.evidence_segments for ctx in contexts):
-                        logger.info(f"✅ Citation processed (INCOMPLETE_REFERENCE_DATA)")
+                        logger.info("No evidence retrieved. Skipping model screening for this citation.")
                     else:
                         logger.info(f"✅ Citation qualified successfully")
                 else:

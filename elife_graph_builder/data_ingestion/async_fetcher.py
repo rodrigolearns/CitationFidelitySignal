@@ -5,7 +5,8 @@ import aiohttp
 import ssl
 import certifi
 from pathlib import Path
-from typing import List, Optional, Dict, Tuple
+from typing import List, Optional, Dict
+import xml.etree.ElementTree as ET
 import logging
 from tqdm import tqdm
 import time
@@ -68,7 +69,8 @@ class AsyncELifeFetcher:
         session: aiohttp.ClientSession,
         count: int = 100,
         page: int = 1,
-        start_date: Optional[str] = None
+        start_date: Optional[str] = None,
+        exclude: set[str] | None = None
     ) -> List[Dict]:
         """
         Fetch article metadata from eLife API (newest first).
@@ -83,7 +85,8 @@ class AsyncELifeFetcher:
             List of article metadata, ordered by publication date DESC
         """
         articles = []
-        per_page = min(count, 100)
+        # A fixed page size keeps checkpoints valid across batch sizes.
+        per_page = 100
         
         while len(articles) < count:
             try:
@@ -97,9 +100,7 @@ class AsyncELifeFetcher:
                     headers=self.headers,
                     timeout=aiohttp.ClientTimeout(total=30)
                 ) as response:
-                    if response.status != 200:
-                        logger.error(f"API returned HTTP {response.status}: {await response.text()}")
-                        break
+                    response.raise_for_status()
                     
                     data = await response.json()
                     items = data.get('items', [])
@@ -108,7 +109,11 @@ class AsyncELifeFetcher:
                         break
                     
                     # Filter research articles
-                    items = [a for a in items if a.get('type') == 'research-article']
+                    self.last_api_page = page
+                    items = [
+                        a for a in items if a.get('type') == 'research-article'
+                        and a.get('id') and (not exclude or a['id'] not in exclude)
+                    ]
                     articles.extend(items)
                     
                     if len(articles) >= count:
@@ -119,7 +124,7 @@ class AsyncELifeFetcher:
                     
             except Exception as e:
                 logger.error(f"Failed to fetch from API: {e}")
-                break
+                raise
         
         return articles[:count]
     
@@ -163,8 +168,6 @@ class AsyncELifeFetcher:
         Returns:
             True if body element exists, False otherwise
         """
-        import xml.etree.ElementTree as ET
-        
         try:
             tree = ET.parse(xml_path)
             root = tree.getroot()
@@ -193,98 +196,60 @@ class AsyncELifeFetcher:
         Args:
             session: aiohttp session
             article_id: eLife article ID
-            version: Article version (ignored - we detect automatically)
+            version: Fallback article version if the latest is unavailable
             progress_bar: Optional tqdm progress bar
         
         Returns:
             Path to downloaded file or None if failed
         """
-        # Use semaphore to limit concurrency
         async with self.semaphore:
-            # Step 1: Get latest version from API
-            latest_version = await self.get_latest_version_async(session, article_id)
-            
-            # Step 2: Try versions in order: latest, then v3, v2, v1
-            versions_to_try = [latest_version]
-            for v in [3, 2, 1]:
-                if v != latest_version and v not in versions_to_try:
-                    versions_to_try.append(v)
-            
-            # Check cache first (any version)
-            for v in versions_to_try:
-                cached_path = self.output_dir / f"elife-{article_id}-v{v}.xml"
-                if cached_path.exists():
-                    if self.check_xml_body_content(cached_path):
-                        self.stats['cached'] += 1
-                        if progress_bar:
-                            progress_bar.update(1)
-                        logger.debug(f"✓ {article_id}: Found cached v{v} with body content")
-                        return cached_path
-                    else:
-                        # Cached file has no body, delete it
-                        cached_path.unlink()
-                        logger.debug(f"✗ {article_id}: Deleted cached v{v} (no body content)")
-            
-            # Step 3: Try downloading versions until we find one with body content
-            for v in versions_to_try:
-                url = f"{self.GITHUB_RAW_URL}/elife-{article_id}-v{v}.xml"
-                output_path = self.output_dir / f"elife-{article_id}-v{v}.xml"
-            
             try:
-                async with session.get(
-                    url,
-                    headers=self.xml_headers,
-                    timeout=aiohttp.ClientTimeout(total=30)
-                ) as response:
-                    if response.status == 200:
-                        content = await response.read()
-                        output_path.write_bytes(content)
-                            
-                            # Validate body content
-                            if self.check_xml_body_content(output_path):
-                        self.stats['downloaded'] += 1
-                        self.backoff_delay = 1.0  # Reset backoff on success
-                        if progress_bar:
-                            progress_bar.update(1)
-                                logger.debug(f"✓ {article_id}: Downloaded v{v} with body content")
-                                # Small delay to be respectful to GitHub
-                                await asyncio.sleep(0.5)
-                        return output_path
-                            else:
-                                # No body content, delete and try next version
-                                output_path.unlink()
-                                logger.debug(f"✗ {article_id}: v{v} has no body content, trying next version")
+                if not article_id or not article_id.isascii() or not article_id.isdigit():
+                    raise ValueError("Invalid eLife article ID")
+                latest = await self.get_latest_version_async(session, article_id)
+                versions = list(dict.fromkeys([latest, version, 3, 2, 1]))
+                for candidate in versions:
+                    path = self.output_dir / f"elife-{article_id}-v{candidate}.xml"
+                    if path.exists() and self.check_xml_body_content(path):
+                        self.stats["cached"] += 1
+                        return path
+
+                for candidate in versions:
+                    path = self.output_dir / f"elife-{article_id}-v{candidate}.xml"
+                    try:
+                        async with session.get(
+                            f"{self.GITHUB_RAW_URL}/{path.name}",
+                            headers=self.xml_headers,
+                            timeout=aiohttp.ClientTimeout(total=30),
+                        ) as response:
+                            if response.status in (403, 429):
+                                self.stats["rate_limited"] += 1
+                                self.backoff_delay = min(self.backoff_delay * 2, self.max_backoff)
+                                pause = self.backoff_delay * random.uniform(1, 1.1)
+                                logger.warning("Rate limited. Waiting %.1fs", pause)
+                                await asyncio.sleep(pause)
+                                break
+                            if response.status != 200:
                                 continue
-                    elif response.status == 404:
-                            logger.debug(f"✗ {article_id}: v{v} not found (404)")
-                            continue  # Try next version
-                    elif response.status == 429 or response.status == 403:
-                            # Rate limited - wait and fail this article
-                        self.stats['rate_limited'] += 1
-                self.backoff_delay = min(self.backoff_delay * 2, self.max_backoff)
-                jitter = random.uniform(0, 0.1 * self.backoff_delay)
-                wait_time = self.backoff_delay + jitter
-                            logger.warning(f"⚠ Rate limited! Backing off {wait_time:.1f}s")
-                await asyncio.sleep(wait_time)
-                            break  # Don't try more versions if rate limited
-                        else:
-                            logger.debug(f"✗ {article_id}: v{v} HTTP {response.status}")
+                            content = await response.read()
+                        # Skip metadata-only versions. Never cache an error response.
+                        body = ET.fromstring(content).find(".//body")
+                        if body is None or not len(body):
                             continue
-                            
-            except asyncio.TimeoutError:
-                    logger.debug(f"✗ {article_id}: v{v} timeout")
-                    continue
-            except Exception as e:
-                    logger.debug(f"✗ {article_id}: v{v} error: {e}")
-                    continue
-            
-            # All versions failed
-                self.stats['failed'] += 1
-                if progress_bar:
-                    progress_bar.update(1)
-            logger.warning(f"✗ {article_id}: All versions failed or have no body content")
+                        path.write_bytes(content)
+                        self.stats["downloaded"] += 1
+                        self.backoff_delay = 1.0
+                        await asyncio.sleep(0.5)
+                        return path
+                    except (aiohttp.ClientError, asyncio.TimeoutError, ET.ParseError) as exc:
+                        logger.warning("Could not retrieve %s: %s", path.name, exc)
+                self.stats["failed"] += 1
+                logger.warning("No full XML available for %s", article_id)
                 return None
-    
+            finally:
+                if progress_bar is not None:
+                    progress_bar.update(1)
+
     async def download_batch_async(
         self,
         articles: List[Dict],
@@ -300,6 +265,8 @@ class AsyncELifeFetcher:
         Returns:
             List of paths to successfully downloaded files
         """
+        # Each synchronous batch starts a fresh event loop.
+        self.semaphore = asyncio.Semaphore(self.max_concurrent)
         self.stats['start_time'] = time.time()
         
         # Create SSL context with certifi certificates
@@ -339,12 +306,12 @@ class AsyncELifeFetcher:
             ]
             
             # Execute all downloads concurrently
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            results = await asyncio.gather(*tasks)
             
             if progress_bar:
                 progress_bar.close()
         
-        # Filter out None and exceptions
+        # Filter out unavailable articles
         downloaded_paths = [
             r for r in results 
             if r is not None and isinstance(r, Path)
@@ -404,9 +371,7 @@ class AsyncELifeFetcher:
         Returns:
             Path to downloaded file or None if failed
         """
-        # Get latest version if not specified
-        if version is None:
-            version = self.get_latest_version(article_id)
+        version = version or 1
         
         # Use async download in a sync wrapper
         async def _download():
@@ -421,7 +386,8 @@ class AsyncELifeFetcher:
         self,
         count: int = 50,
         page: int = 1,
-        max_concurrent: int = None
+        max_concurrent: int = None,
+        exclude: set[str] | None = None,
     ) -> List[Path]:
         """
         Sync wrapper for async download.
@@ -447,7 +413,7 @@ class AsyncELifeFetcher:
             async with aiohttp.ClientSession(connector=connector, headers=self.headers) as session:
                 # Get article list starting from page
                 logger.info(f"Fetching {count} articles from eLife API (page {page})...")
-                articles = await self.get_recent_articles_async(session, count * 2, page=page)
+                articles = await self.get_recent_articles_async(session, count, page=page, exclude=exclude)
                 
                 if not articles:
                     logger.error("No articles found")
@@ -456,7 +422,10 @@ class AsyncELifeFetcher:
                 logger.info(f"Found {len(articles)} articles, downloading XMLs...")
                 
             # Download XMLs
-            return await self.download_batch_async(articles[:count])
+            paths = await self.download_batch_async(articles[:count])
+            if not paths:
+                raise RuntimeError("No article XML downloaded. Check the eLife archive and retry.")
+            return paths
         
         # Run async code
         return asyncio.run(_download())

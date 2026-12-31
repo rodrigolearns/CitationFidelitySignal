@@ -1,0 +1,2 @@
+# The single-file viewer is rebuilt and checked against its sources in CI.
+docs/explorer.html linguist-generated=true -diff

@@ -1,9 +1,10 @@
 """Data models for eLife citation graph."""
 
-from datetime import datetime
-from typing import List, Optional, Set, Dict
-from pydantic import BaseModel, Field, validator
 import uuid
+from datetime import datetime
+from typing import Dict, List, Literal, Optional, Set
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ArticleMetadata(BaseModel):
@@ -19,14 +20,14 @@ class ArticleMetadata(BaseModel):
     abstract: Optional[str] = None
     xml_file_path: str
     
-    @validator('doi')
+    @field_validator('doi')
     def validate_doi(cls, v):
         """Ensure DOI is properly formatted."""
         if not v.startswith('10.'):
             raise ValueError(f'Invalid DOI format: {v}')
         return v.strip()
     
-    @validator('article_id', 'doi')
+    @field_validator('article_id', 'doi')
     def strip_whitespace(cls, v):
         """Strip whitespace from string fields."""
         return v.strip() if isinstance(v, str) else v
@@ -44,7 +45,7 @@ class Reference(BaseModel):
     is_elife: bool = False  # Computed: whether this references an eLife paper
     target_article_id: Optional[str] = None  # If eLife paper, the article ID
     
-    @validator('doi')
+    @field_validator('doi')
     def normalize_doi(cls, v):
         """Normalize DOI format."""
         if v is None:
@@ -85,10 +86,7 @@ class CitationEdge(BaseModel):
     citation_count: int = 0
     sections: Set[str] = Field(default_factory=set)
     
-    class Config:
-        """Pydantic configuration."""
-        # Allow mutable default for sections set
-        validate_assignment = True
+    model_config = ConfigDict(validate_assignment=True)
 
 
 class ProcessedArticle(BaseModel):
@@ -138,6 +136,7 @@ class EnhancedEvidenceSegment(BaseModel):
     text: str  # The actual text of the evidence passage
     paragraph_context: str  # Full paragraph containing the segment
     similarity_score: float  # Semantic similarity score (0-1)
+    ranking_score: Optional[float] = None  # Section-weighted score, may exceed one
     retrieval_method: str = "hybrid"  # How it was retrieved
     paragraph_index: Optional[int] = None  # Position in article
 
@@ -210,12 +209,16 @@ class CitationClassification(BaseModel):
 
 
 class SecondRoundClassification(BaseModel):
-    """In-depth second-round classification with expanded evidence."""
+    """Current verification attempt. Unresolved checks carry no verdict."""
     
     citation_type: str = "UNKNOWN"  # CONCEPTUAL, METHODOLOGICAL, BACKGROUND, ATTRIBUTION
-    category: str  # Final classification category
-    confidence: float  # 0.0-1.0 (typically higher than first round)
-    determination: str  # "CONFIRMED" or "CORRECTED"
+    category: Optional[Literal[
+        "SUPPORT", "CONTRADICT", "NOT_SUBSTANTIATE", "OVERSIMPLIFY",
+        "IRRELEVANT", "MISQUOTE", "INDIRECT", "ETIQUETTE",
+    ]]
+    confidence: Optional[float] = Field(ge=0, le=1, strict=True)
+    determination: Literal["CONFIRMED", "CORRECTED", "FAILED", "SKIPPED"]
+    failure_history: List[Dict] = Field(default_factory=list)
     detailed_explanation: str = ""  # Eloquent 150-250 word explanation for researchers
     justification: str  # Technical reasoning (250+ words) for system debugging
     classified_at: Optional[str] = None  # ISO timestamp
@@ -225,7 +228,7 @@ class SecondRoundClassification(BaseModel):
     # User-friendly fields for Citation Detail page
     user_overview: str = ""  # 1 sentence verdict
     key_findings: List[str] = Field(default_factory=list)  # Bullet points of key evidence
-    recommendation: str = "NEEDS_REVIEW"  # "ACCURATE", "NEEDS_REVIEW", "MISREPRESENTATION"
+    recommendation: Optional[Literal["ACCURATE", "NEEDS_REVIEW", "MISREPRESENTATION"]]
     
     # Evidence used
     evidence_count: int  # Number of evidence segments (typically 15)
@@ -236,6 +239,19 @@ class SecondRoundClassification(BaseModel):
     # First round context
     first_round_category: str  # What the first round classified as
     first_round_confidence: float  # First round confidence score
+
+    @model_validator(mode="after")
+    def validate_verdict(self):
+        labels = (self.category, self.confidence, self.recommendation)
+        if self.determination in ("FAILED", "SKIPPED"):
+            if any(value is not None for value in labels):
+                raise ValueError("An unresolved check cannot carry a verdict")
+        else:
+            if None in labels or not self.justification.strip():
+                raise ValueError("Incomplete judgment")
+            if (self.determination == "CONFIRMED") != (self.category == self.first_round_category):
+                raise ValueError("Determination does not match the category change")
+        return self
 
 
 # ============================================================================
