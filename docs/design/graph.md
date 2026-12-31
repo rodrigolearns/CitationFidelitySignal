@@ -1,3 +1,5 @@
+> **Historical design note.** This proposal includes ideas and targets that may differ from the current implementation. See the [project overview](../../README.md) and [setup guide](../setup.md) for the working system.
+
 # Product Requirements Document (PRD)
 ## eLife Self-Citation Graph & Citation Qualification System
 
@@ -92,7 +94,7 @@ This system supports downstream citation fidelity analysis using established cla
   - `CITES` relationships with metadata (citation_count, sections, ref_id)
   - Constraints on DOI uniqueness
   - Indexes on article_id and DOI
-- **Access**: http://localhost:7474 (neo4j / elifecitations2024)
+- **Access**: http://localhost:7474 (credentials configured locally)
 - **Current Size**: 1,379 articles, 1.29M citations, 938 eLife→eLife edges
 
 **6. StreamingCitationPipeline**

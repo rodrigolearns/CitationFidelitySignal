@@ -1,12 +1,10 @@
+> **Historical design note.** This proposal includes ideas and targets that may differ from the current implementation. See the [project overview](../../README.md) and [setup guide](../setup.md) for the working system.
+
 **Product Requirements Document (PRD): Citation Fidelity Microservice**
 
 ---
 
 **Product Title:** Citation Fidelity Verification Microservice
-
-**Author:** [Your Name]
-
-**Created:** [Date]
 
 **Overview:**
 This microservice provides an API to evaluate the fidelity of in-text citations within a scholarly paper. Users submit a "central paper" (under review) and all "cited papers" (referenced sources). The service returns a detailed citation-by-citation analysis, assessing whether each citation accurately reflects its source, classifying potential misrepresentations using a fine-grained schema, and generating a visualization-ready JSON payload.
