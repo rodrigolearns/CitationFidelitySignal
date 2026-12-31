@@ -12,7 +12,7 @@ Usage:
 """
 
 import sys
-import json
+import argparse
 import logging
 from pathlib import Path
 
@@ -20,7 +20,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from elife_graph_builder.impact_assessment import ImpactAssessmentWorkflow
-from elife_graph_builder.config import Config
 
 # Setup logging
 logging.basicConfig(
@@ -33,13 +32,15 @@ logger = logging.getLogger(__name__)
 def main():
     """Run impact analysis on a single paper."""
     
-    if len(sys.argv) < 2:
-        print("Usage: python scripts/5_impact_assessment.py <article_id>")
-        print("Example: python scripts/5_impact_assessment.py 84538")
-        sys.exit(1)
-    
-    article_id = sys.argv[1]
-    
+    parser = argparse.ArgumentParser(
+        description="Assess flagged contexts for one citing paper.",
+        epilog="Model requests send excerpts to your configured provider and can incur charges.",
+    )
+    parser.add_argument("article_id", help="Numeric eLife ID of a citing paper in your graph")
+    article_id = parser.parse_args().article_id
+    if not article_id.isascii() or not article_id.isdigit():
+        parser.error("Use a numeric article ID")
+
     print("=" * 80)
     print(f"🎯 Workflow 5: Impact Assessment & Reporting")
     print(f"📄 Paper: eLife.{article_id}")
@@ -86,8 +87,8 @@ def main():
             # Recommendations
             recs = result.phase_b_analysis.recommendations
             print(f"💡 Recommendations:")
-            print(f"   For Reviewers: {recs['for_reviewers'][:150]}...")
-            print(f"   For Readers: {recs['for_readers'][:150]}...")
+            print(f"   For Reviewers: {recs.get('for_reviewers', '')[:150]}...")
+            print(f"   For Readers: {recs.get('for_readers', '')[:150]}...")
             print()
             
             print("=" * 80)
@@ -98,8 +99,7 @@ def main():
             print("❌ Analysis failed - no result returned")
             
     except Exception as e:
-        logger.error(f"Error during analysis: {e}", exc_info=True)
-        print(f"\n❌ ERROR: {e}")
+        logger.error("Assessment failed (%s). Check cached XML and provider configuration.", type(e).__name__)
         sys.exit(1)
     
     finally:
