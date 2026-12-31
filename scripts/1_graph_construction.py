@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from elife_graph_builder.streaming_pipeline import StreamingCitationPipeline
+from elife_graph_builder.graph_construction import StreamingCitationPipeline
 
 logging.basicConfig(
     level=logging.INFO,
@@ -22,20 +22,20 @@ def main():
     parser.add_argument('--batch-size', type=int, default=50, help='Batch size (default: 50)')
     parser.add_argument('--enable-cleanup', action='store_true', help='Enable XML cleanup (delete non-citing papers)')
     args = parser.parse_args()
+    if args.limit < 1 or args.batch_size < 1:
+        parser.error("--limit and --batch-size must be positive")
     
     print("\n" + "="*70)
     print("🌊 STREAMING CITATION GRAPH PIPELINE")
     print("="*70)
     print("\nThis will:")
-    print("  1. Download articles in batches (50 at a time)")
+    print(f"  1. Download articles in batches (up to {args.batch_size} at a time)")
     print("  2. Parse and extract citations")
     print("  3. Stream results to Neo4j incrementally")
     print("  4. Handle rate limiting automatically")
     if args.enable_cleanup:
         print("  5. Clean up XMLs for articles without eLife citations")
     print("\nNeo4j UI: http://localhost:7474")
-    print("  Username: neo4j")
-    print("  Password: elifecitations2024")
     print("\nPress Ctrl+C to stop gracefully")
     print("="*70)
     
@@ -52,7 +52,7 @@ def main():
         print("\n\n⚠️  Stopping pipeline...")
     finally:
         pipeline.close()
-        print("\n✅ Pipeline closed. Graph is saved in Neo4j.")
+        print("\nPipeline closed.")
 
 
 if __name__ == '__main__':

@@ -10,6 +10,8 @@ import logging
 import argparse
 from neo4j import GraphDatabase
 
+from elife_graph_builder.config import Config
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
@@ -18,9 +20,9 @@ logger = logging.getLogger(__name__)
 
 
 def clear_qualifications(
-    neo4j_uri: str = "bolt://localhost:7687",
-    neo4j_user: str = "neo4j",
-    neo4j_password: str = "elifecitations2024",
+    neo4j_uri: str = Config.NEO4J_URI,
+    neo4j_user: str = Config.NEO4J_USER,
+    neo4j_password: str = Config.NEO4J_PASSWORD,
     clear_classifications: bool = True
 ):
     """
@@ -32,7 +34,7 @@ def clear_qualifications(
         neo4j_password: Neo4j password
         clear_classifications: If True, also clear classification data
     """
-    driver = GraphDatabase.driver(neo4j_uri, auth=(neo4j_user, neo4j_password))
+    driver = GraphDatabase.driver(neo4j_uri, auth=(neo4j_user, neo4j_password), database=Config.NEO4J_DATABASE)
     
     try:
         with driver.session() as session:
@@ -65,9 +67,9 @@ def clear_qualifications(
                 print("  - All classification data")
             
             print("\nYou will need to re-run:")
-            print("  1. scripts/extract_evidence.py --batch-size 10")
+            print("  1. scripts/1_retrieve_evidence.py --limit 10")
             if clear_classifications:
-                print("  2. scripts/evaluate_fidelity.py --batch-size 10")
+                print("  2. scripts/2_rapid_screening.py --batch-size 10")
             
             response = input("\nProceed? (yes/no): ")
             
@@ -106,9 +108,9 @@ def clear_qualifications(
             print(f"✅ Successfully cleared {cleared} qualified citations")
             print("=" * 70)
             print("\nNext steps:")
-            print("  1. python3 scripts/extract_evidence.py --batch-size 10")
+            print("  1. python3 scripts/1_retrieve_evidence.py --limit 10")
             if clear_classifications:
-                print("  2. python3 scripts/evaluate_fidelity.py --batch-size 10")
+                print("  2. python3 scripts/2_rapid_screening.py --batch-size 10")
             print()
     
     finally:

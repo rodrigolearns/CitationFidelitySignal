@@ -7,6 +7,9 @@ from elife_graph_builder.retrievers.bm25_retriever import Paragraph
 from elife_graph_builder.models import EvidenceSegment
 
 
+pytestmark = pytest.mark.integration
+
+
 @pytest.fixture(scope="module")
 def semantic_retriever():
     """Fixture to load model once per test module."""

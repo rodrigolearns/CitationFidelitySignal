@@ -86,3 +86,21 @@ def test_tokenize_query():
     # Should remove stop words
     assert "the" not in tokens
     assert "in" not in tokens
+
+
+def test_hybrid_relaxes_cutoff_without_reencoding(monkeypatch, sample_article_xml):
+    from unittest.mock import MagicMock
+    from elife_graph_builder.models import EvidenceSegment
+    from elife_graph_builder.retrievers import HybridEvidenceRetriever
+
+    semantic = MagicMock()
+    monkeypatch.setattr("elife_graph_builder.retrievers.hybrid_retriever.SemanticRetriever",
+                        lambda **kwargs: semantic)
+    semantic.retrieve_evidence.return_value = [
+        EvidenceSegment(section="Results", text="Example", similarity_score=score)
+        for score in [0.8, 0.62, 0.45, 0.21]
+    ]
+    evidence = HybridEvidenceRetriever().retrieve("neural circuits", sample_article_xml)
+    assert [segment.similarity_score for segment in evidence] == [0.8, 0.62, 0.45]
+    assert all(segment.retrieval_method == "hybrid" for segment in evidence)
+    semantic.retrieve_evidence.assert_called_once()

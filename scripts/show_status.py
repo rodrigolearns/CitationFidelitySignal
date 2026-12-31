@@ -58,11 +58,10 @@ def main():
     
     print("\n🌐 View graph:")
     print("   http://localhost:7474")
-    print("   Login: neo4j / elifecitations2024")
     
     print("\n💡 Next steps:")
-    print(f"   Continue processing: python3 scripts/continue_processing.py 1000")
-    print(f"   Reset and restart:   python3 scripts/continue_processing.py 100 --reset")
+    print(f"   Continue processing: python3 scripts/1_graph_construction.py --limit 100")
+    print(f"   Retrieve evidence:   python3 scripts/1_retrieve_evidence.py --limit 10")
     print("="*70 + "\n")
 
 

@@ -225,10 +225,7 @@ class TargetPaperProcessor:
         print("=" * 70)
         
         qualification_pipeline = CitationQualificationPipeline(
-            xml_cache_dir=str(self.samples_dir),
-            neo4j_uri="bolt://localhost:7687",
-            neo4j_user="neo4j",
-            neo4j_password="elifecitations2024"
+            xml_cache_dir=str(self.samples_dir)
         )
         
         try:

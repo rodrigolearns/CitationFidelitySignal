@@ -18,6 +18,8 @@ import json
 import argparse
 from neo4j import GraphDatabase
 
+from elife_graph_builder.config import Config
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
@@ -26,9 +28,9 @@ logger = logging.getLogger(__name__)
 
 
 def clear_classifications(
-    neo4j_uri: str = "bolt://localhost:7687",
-    neo4j_user: str = "neo4j",
-    neo4j_password: str = "elifecitations2024",
+    neo4j_uri: str = Config.NEO4J_URI,
+    neo4j_user: str = Config.NEO4J_USER,
+    neo4j_password: str = Config.NEO4J_PASSWORD,
     dry_run: bool = False,
     force: bool = False
 ):
@@ -41,7 +43,7 @@ def clear_classifications(
         neo4j_password: Neo4j password
         dry_run: If True, only show what would be cleared
     """
-    driver = GraphDatabase.driver(neo4j_uri, auth=(neo4j_user, neo4j_password))
+    driver = GraphDatabase.driver(neo4j_uri, auth=(neo4j_user, neo4j_password), database=Config.NEO4J_DATABASE)
     
     try:
         with driver.session() as session:
@@ -74,8 +76,8 @@ def clear_classifications(
             print("  - classified flag")
             print("  - second_round_classified flag")
             print("\n📝 NEXT STEPS AFTER CLEARING:")
-            print("  1. python3 scripts/evaluate_fidelity.py --batch-size 10")
-            print("  2. python3 scripts/final_determination.py --batch-size 5")
+            print("  1. python3 scripts/2_rapid_screening.py --batch-size 10")
+            print("  2. python3 scripts/3_deep_verification.py --batch-size 5")
             print()
             
             if dry_run:
@@ -139,8 +141,8 @@ def clear_classifications(
             print(f"✅ Successfully cleared {citations_updated} citations")
             print("=" * 70)
             print("\nYou can now re-run Workflow 2 and Workflow 3 with the new code:")
-            print("  1. python3 scripts/evaluate_fidelity.py --batch-size 10")
-            print("  2. python3 scripts/final_determination.py --batch-size 5")
+            print("  1. python3 scripts/2_rapid_screening.py --batch-size 10")
+            print("  2. python3 scripts/3_deep_verification.py --batch-size 5")
             print()
     
     finally:

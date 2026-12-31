@@ -11,6 +11,8 @@ import argparse
 from pathlib import Path
 from neo4j import GraphDatabase
 
+from elife_graph_builder.config import Config
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
@@ -19,9 +21,9 @@ logger = logging.getLogger(__name__)
 
 
 def clear_neo4j(
-    neo4j_uri: str = "bolt://localhost:7687",
-    neo4j_user: str = "neo4j",
-    neo4j_password: str = "elifecitations2024",
+    neo4j_uri: str = Config.NEO4J_URI,
+    neo4j_user: str = Config.NEO4J_USER,
+    neo4j_password: str = Config.NEO4J_PASSWORD,
     force: bool = False
 ):
     """
@@ -32,7 +34,7 @@ def clear_neo4j(
         neo4j_user: Neo4j username
         neo4j_password: Neo4j password
     """
-    driver = GraphDatabase.driver(neo4j_uri, auth=(neo4j_user, neo4j_password))
+    driver = GraphDatabase.driver(neo4j_uri, auth=(neo4j_user, neo4j_password), database=Config.NEO4J_DATABASE)
     
     try:
         with driver.session() as session:
@@ -66,9 +68,9 @@ def clear_neo4j(
             print(f"  - {rel_count} relationships")
             print("\nThis action cannot be undone!")
             print("\nYou will need to re-run:")
-            print("  1. scripts/build_citation_graph.py")
-            print("  2. scripts/extract_evidence.py")
-            print("  3. scripts/evaluate_fidelity.py")
+            print("  1. scripts/1_graph_construction.py")
+            print("  2. scripts/1_retrieve_evidence.py")
+            print("  3. scripts/2_rapid_screening.py")
             
             if not force:
                 response = input("\nType 'DELETE ALL' to confirm: ")
@@ -113,17 +115,17 @@ def main():
     )
     parser.add_argument(
         '--neo4j-uri',
-        default="bolt://localhost:7687",
+        default=Config.NEO4J_URI,
         help='Neo4j connection URI'
     )
     parser.add_argument(
         '--neo4j-user',
-        default="neo4j",
+        default=Config.NEO4J_USER,
         help='Neo4j username'
     )
     parser.add_argument(
         '--neo4j-password',
-        default="elifecitations2024",
+        default=Config.NEO4J_PASSWORD,
         help='Neo4j password'
     )
     parser.add_argument(

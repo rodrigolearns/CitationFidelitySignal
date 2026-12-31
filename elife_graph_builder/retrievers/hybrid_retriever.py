@@ -39,21 +39,22 @@ class HybridEvidenceRetriever:
         Stage 1 (BM25): Fast keyword-based filtering to get candidate passages
         Stage 2 (Semantic): Re-rank candidates using semantic similarity
         
-        IMPORTANT: Always returns at least `minimum_segments` results, even if
-        similarity scores are low. This ensures LLM always has evidence to evaluate.
-        
+        Lower the threshold if needed to seek at least minimum_segments.
+        The available passages may still be fewer or unrelated to the claim.
+
         Args:
             citation_context: Citation context text
             reference_article_xml: Full JATS XML of reference article
             bm25_top_n: Number of candidates to get from BM25 (default: 20)
             final_top_k: Final number of evidence segments (default: 5)
             min_similarity: Initial minimum semantic similarity threshold (default: 0.7)
-            minimum_segments: Always return at least this many (default: 3)
+            minimum_segments: Target number before stopping threshold relaxation
         
         Returns:
             List of EvidenceSegment objects, ranked by semantic similarity
         """
-        logger.info(f"Starting hybrid retrieval for context: {citation_context[:50]}...")
+        if not 0 <= min_similarity <= 1:
+            raise ValueError("min_similarity must be between 0 and 1")
         
         # Stage 1: BM25 keyword search (fast filtering)
         logger.debug(f"Stage 1: BM25 search (top_n={bm25_top_n})")
@@ -72,60 +73,21 @@ class HybridEvidenceRetriever:
             logger.warning("No BM25 candidates found")
             return []
         
-        # Stage 2: Semantic re-ranking with adaptive threshold
-        evidence_segments = []
-        current_threshold = min_similarity
-        
-        # Try progressively lower thresholds until we have enough segments
-        thresholds = [min_similarity, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.0]
-        
-        for threshold in thresholds:
+        # Score each candidate once, then relax the cutoff without re-embedding.
+        ranked = self.semantic.retrieve_evidence(
+            citation_context, bm25_candidates, top_k=final_top_k, min_similarity=0.0
+        )
+        for threshold in (min_similarity, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.0):
             if threshold > min_similarity:
-                continue  # Skip higher thresholds
-            
-            evidence_segments = self.semantic.retrieve_evidence(
-                citation_context,
-                bm25_candidates,
-                top_k=max(final_top_k, minimum_segments),  # Get enough for minimum
-                min_similarity=threshold
-            )
-            
-            if len(evidence_segments) >= minimum_segments:
-                current_threshold = threshold
+                continue
+            evidence = [segment for segment in ranked if segment.similarity_score >= threshold]
+            if len(evidence) >= minimum_segments:
                 break
-        
-        # Update retrieval method to "hybrid"
-        for segment in evidence_segments:
+        for segment in evidence:
             segment.retrieval_method = "hybrid"
-        
-        # Log results
-        if current_threshold < min_similarity:
-            logger.warning(
-                f"Lowered threshold from {min_similarity:.2f} to {current_threshold:.2f} "
-                f"to get {len(evidence_segments)} segments (minimum: {minimum_segments})"
-            )
-        else:
-            logger.info(
-                f"Hybrid retrieval returned {len(evidence_segments)} evidence segments "
-                f"(similarity >= {current_threshold:.2f})"
-            )
-        
-        # Ensure we have at least minimum_segments (take top by score)
-        if len(evidence_segments) < minimum_segments and len(bm25_candidates) >= minimum_segments:
-            logger.warning(
-                f"Only {len(evidence_segments)} segments found, forcing minimum {minimum_segments}"
-            )
-            # Get top N by similarity, even with very low scores
-            all_scored = self.semantic.retrieve_evidence(
-                citation_context,
-                bm25_candidates,
-                top_k=minimum_segments,
-                min_similarity=0.0  # No threshold
-            )
-            evidence_segments = all_scored[:minimum_segments]
-        
-        return evidence_segments
-    
+        logger.info("Retrieved %d passages at similarity >= %.2f", len(evidence), threshold)
+        return evidence
+
     def batch_retrieve(
         self,
         citation_contexts: List[str],

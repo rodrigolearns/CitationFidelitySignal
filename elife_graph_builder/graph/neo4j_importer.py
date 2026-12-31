@@ -5,14 +5,12 @@ import json
 from typing import List, Dict, Optional
 from neo4j import GraphDatabase
 from pathlib import Path
-import os
-from dotenv import load_dotenv
+from ..config import Config
 
 from ..models import ArticleMetadata, CitationEdge, CitationContext
 
 logger = logging.getLogger(__name__)
 
-load_dotenv()
 
 
 class StreamingNeo4jImporter:
@@ -38,16 +36,19 @@ class StreamingNeo4jImporter:
         Args:
             uri: Neo4j URI (defaults to env var or 'bolt://localhost:7687')
             user: Neo4j username (defaults to env var or 'neo4j')
-            password: Neo4j password (defaults to env var or 'elifecitations2024')
+            password: Neo4j password (defaults to NEO4J_PASSWORD)
         """
-        self.uri = uri or os.getenv('NEO4J_URI', 'bolt://localhost:7687')
-        self.user = user or os.getenv('NEO4J_USER', 'neo4j')
-        self.password = password or os.getenv('NEO4J_PASSWORD', 'elifecitations2024')
+        self.uri = uri or Config.NEO4J_URI
+        self.user = user or Config.NEO4J_USER
+        self.password = password or Config.NEO4J_PASSWORD
+        if not self.password:
+            raise ValueError('Set NEO4J_PASSWORD in .env before connecting to Neo4j.')
         
         try:
             self.driver = GraphDatabase.driver(
                 self.uri,
                 auth=(self.user, self.password),
+                database=Config.NEO4J_DATABASE,
                 max_connection_pool_size=50
             )
             self.driver.verify_connectivity()
@@ -209,9 +210,8 @@ class StreamingNeo4jImporter:
         """Get current graph statistics."""
         with self.driver.session() as session:
             result = session.run("""
-                MATCH (a:Article)
-                OPTIONAL MATCH ()-[c:CITES]->()
-                RETURN count(DISTINCT a) as articles, count(c) as citations
+                RETURN COUNT { (:Article) } AS articles,
+                       COUNT { ()-[:CITES]->() } AS citations
             """)
             record = result.single()
             return {
@@ -235,27 +235,12 @@ class StreamingNeo4jImporter:
             ref_id: Reference ID
             contexts: List of CitationContext objects with evidence
         """
-        # Convert contexts to dict format
-        contexts_data = []
-        for ctx in contexts:
-            context_dict = {
-                'instance_id': ctx.instance_id,
-                'section': ctx.section,
-                'context_text': ctx.context_text,
-                'evidence_count': len(ctx.evidence_segments),
-                'evidence_segments': [
-                    {
-                        'section': seg.section,
-                        'text': seg.text,
-                        'similarity_score': seg.similarity_score,
-                        'retrieval_method': seg.retrieval_method,
-                        'paragraph_index': seg.paragraph_index
-                    }
-                    for seg in ctx.evidence_segments
-                ]
-            }
-            contexts_data.append(context_dict)
-        
+        # Preserve source identifiers and exact citation windows for later passes.
+        contexts_data = [
+            {**ctx.model_dump(exclude_none=True), "evidence_count": len(ctx.evidence_segments)}
+            for ctx in contexts
+        ]
+
         # Serialize to JSON string for Neo4j storage
         contexts_json = json.dumps(contexts_data)
         
