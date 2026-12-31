@@ -132,8 +132,14 @@ export function Article({ item }) {
         {item.title || 'Untitled article'} ↗
       </a>
       <p>
-        {item.authors?.slice(0, 3).join(', ')}
-        {item.authors?.length > 3 && ' et al.'} · eLife.{item.id} {item.year} {item.doi}
+        {item.authors?.length > 0 && (
+          <>
+            {item.authors.slice(0, 3).join(', ')}
+            {item.authors.length > 3 && ' et al.'} ·{' '}
+          </>
+        )}
+        eLife.{item.id} {item.year && ' · ' + item.year}
+        {item.doi && <small>DOI {item.doi}</small>}
       </p>
     </>
   )

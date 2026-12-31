@@ -1227,3 +1227,20 @@ dialog h2 {
     font-size: 11px;
   }
 }
+
+.filters input[type='search'] {
+  flex: 1 1 230px;
+}
+.context .claim-title {
+  color: var(--accent);
+}
+.context .evidence-title {
+  color: var(--green);
+}
+.context mark {
+  background-color: #e1e6ff;
+}
+.context .pair:first-of-type details p {
+  font: 430 18px/1.53 var(--serif);
+  color: var(--ink);
+}

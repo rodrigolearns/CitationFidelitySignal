@@ -72,6 +72,29 @@ function Evidence({ segments = [] }) {
   ))
 }
 
+function Claim({ context }) {
+  const { context_text: text, in_text_citation: anchor, citation_sentence: sentence } = context
+  // Only emphasize a unique match in the focal sentence. Two mentions can
+  // have the same author and year but be used to support different claims.
+  const focus = sentence && text?.includes(sentence) ? sentence : text
+  if (
+    !anchor ||
+    !focus ||
+    text.indexOf(focus) !== text.lastIndexOf(focus) ||
+    !focus.includes(anchor) ||
+    focus.indexOf(anchor) !== focus.lastIndexOf(anchor)
+  )
+    return <blockquote>{text}</blockquote>
+  const start = text.indexOf(focus) + focus.indexOf(anchor)
+  return (
+    <blockquote>
+      {text.slice(0, start)}
+      <mark>{anchor}</mark>
+      {text.slice(start + anchor.length)}
+    </blockquote>
+  )
+}
+
 function Assessment({ check, second }) {
   const failed =
     ['FAILED', 'SKIPPED'].includes(check?.determination) || check?.category === 'EVAL_FAILED'
@@ -103,6 +126,7 @@ function Assessment({ check, second }) {
           </div>
           {check.recommendation && <p>{label(check.recommendation)}</p>}
           <p>{check.user_overview || check.justification}</p>
+          {check.model_used && <small>Model · {check.model_used}</small>}
           {check.key_findings?.length > 0 && (
             <ul>
               {check.key_findings.map((item, i) => (
@@ -185,11 +209,11 @@ export default function CitationDetail() {
           </h2>
           <div className="pair">
             <div>
-              <h3>Citing passage</h3>
-              <blockquote>{context.context_text}</blockquote>
+              <h3 className="claim-title">Citing passage</h3>
+              <Claim context={context} />
             </div>
             <div>
-              <h3>Source evidence</h3>
+              <h3 className="evidence-title">Source evidence</h3>
               <Evidence segments={context.evidence_segments} />
               {!!context.second_round?.enhanced_evidence?.length && (
                 <details>

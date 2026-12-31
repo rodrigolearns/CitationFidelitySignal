@@ -32,8 +32,8 @@ function Report({ value }) {
   })
 }
 
-function PaperNotes({ saved, endpoint }) {
-  const [notes, setNotes] = useState(saved)
+function PaperNotes({ saved, endpoint, draft, setDraft }) {
+  const notes = draft ?? saved
   const [saving, setSaving] = useState(false)
   const [status, setStatus] = useState('')
   async function save() {
@@ -56,7 +56,7 @@ function PaperNotes({ saved, endpoint }) {
           rows={3}
           value={notes}
           onChange={(e) => {
-            setNotes(e.target.value)
+            setDraft(e.target.value)
             setStatus('Unsaved changes')
           }}
         />
@@ -65,7 +65,9 @@ function PaperNotes({ saved, endpoint }) {
         <button onClick={save} disabled={saving}>
           Save notes
         </button>
-        <span role="status">{status}</span>
+        <span role="status">
+          {status || (draft != null && draft !== saved ? 'Unsaved changes' : '')}
+        </span>
       </div>
     </div>
   )
@@ -76,6 +78,7 @@ export default function ProblematicPaperDetail() {
   const endpoint = 'problematic-paper/' + encodeURIComponent(article_id)
   const { data, ...load } = useGraph(endpoint, 'health')
   const [neo, setNeo] = useState(false)
+  const [draft, setDraft] = useState(null)
   const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -145,7 +148,12 @@ export default function ProblematicPaperDetail() {
         )}
         {error && <p role="alert">{error}</p>}
       </section>
-      <PaperNotes saved={paper.neo_reviewer_notes || ''} endpoint={endpoint} />
+      <PaperNotes
+        draft={draft}
+        setDraft={setDraft}
+        saved={paper.neo_reviewer_notes || ''}
+        endpoint={endpoint}
+      />
       <section className="box card">
         <h2>Flagged contexts ({paper.problematic_citations.length})</h2>
         {paper.problematic_citations.map((c, i) => (

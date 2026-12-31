@@ -32,7 +32,7 @@ function ReviewStatus({ item, reviewed, onChange }) {
 }
 
 function SecondPass({ summary }) {
-  if (!summary) return <span>Pending</span>
+  if (!summary) return <span>No check</span>
   return (
     <div className="outcomes">
       {summary.has_second_round && (
@@ -218,11 +218,12 @@ function Results({ citations, papers }) {
                 to={`/citation/${c.source_id}/${c.target_id}` + query({ reference_id: c.reference_id })}
               >
                 <small>
-                  Citing · eLife.{c.source_id} {c.source_year} · {c.context_count} contexts
+                  Citing · eLife.{c.source_id} · {c.source_year} · {c.context_count}{' '}
+                  {c.context_count === 1 ? 'context' : 'contexts'}
                 </small>
                 {c.source_title || 'Untitled'}
                 <small>
-                  Cited · eLife.{c.target_id} {c.target_year}
+                  Cited · eLife.{c.target_id} · {c.target_year}
                 </small>
                 {c.target_title || 'Untitled'}
               </Link>

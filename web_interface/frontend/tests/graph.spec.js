@@ -139,3 +139,33 @@ test('a stopped API leaves the examples available', async ({ page }) => {
   await page.getByText('Open the examples').click()
   await expect(page.getByRole('heading', { name: 'Citation review' })).toBeVisible()
 })
+
+test('draft notes survive an analysis refresh and switching scopes', async ({ page }) => {
+  let refreshed = false
+  await page.route(base + '**', (route) => {
+    const request = route.request()
+    if (request.method() === 'POST') {
+      refreshed = true
+      return route.fulfill({ json: { success: true } })
+    }
+    if (request.url().endsWith('/health'))
+      return route.fulfill({ json: { provider: 'deepseek', provider_configured: true } })
+    return route.fulfill({
+      json: {
+        title: 'Example paper',
+        problematic_citations: [],
+        impact_analysis: refreshed ? { overall_classification: 'MINOR_CONCERN' } : null,
+      },
+    })
+  })
+  await page.goto('/problematic-paper/100')
+  const notes = page.getByLabel('Reference review notes')
+  await notes.fill('Read the methods')
+  await page.getByText('By reference').click()
+  await page.getByText('By citation').click()
+  await page.getByText('Run citation analysis…').click()
+  await page.getByText('Confirm paid analysis').click()
+  await expect(page.getByText('MINOR_CONCERN')).toBeVisible()
+  await expect(notes).toHaveValue('Read the methods')
+  await expect(page.getByText('Unsaved changes')).toBeVisible()
+})
