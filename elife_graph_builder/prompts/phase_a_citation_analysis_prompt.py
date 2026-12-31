@@ -72,7 +72,7 @@ Read the citing paper context and determine:
 Read both papers carefully:
 
 **From citing paper:**
-- Extract the FULL paragraph containing the citation
+- Use the supplied citing passage and identify any limitations of the excerpt
 - Identify the SPECIFIC claim being made
 - Note the section (Introduction/Methods/Results/Discussion)
 
@@ -214,6 +214,22 @@ Return only a JSON array, including limitations in each assessment.
 """
 
 
+def _citation_excerpt(citation: dict, limit: int = 1200) -> str:
+    """Center the excerpt on the citation even if it falls near the end of a section."""
+    focus = " ".join((citation.get("citation_sentence") or citation.get("context_text") or "").split())
+    for key in ("surrounding_context", "full_paragraph", "context_text"):
+        text = " ".join((citation.get(key) or "").split())
+        if not text:
+            continue
+        position = text.find(focus)
+        if position < 0:
+            continue
+        start = max(0, min(position - (limit - len(focus)) // 2, len(text) - limit))
+        end = start + limit
+        return ("[…] " if start else "") + text[start:end] + (" […]" if end < len(text) else "")
+    return "No additional context available."
+
+
 def format_phase_a_prompt(
     citing_paper: dict,
     problematic_citations: list,
@@ -265,11 +281,11 @@ def format_phase_a_prompt(
 - Section: {citation.get('section', 'Unknown')}
 - Paragraph #{citation.get('paragraph_number', '?')}
 
-**Citation Context (Full Paragraph):**
-{citation.get('full_paragraph', '')[:800]}...
+**Citing passage for this reference:**
+{citation.get('citation_sentence') or citation.get('context_text') or 'Exact sentence unavailable.'}
 
-**Surrounding Context (2 paragraphs before/after):**
-{citation.get('surrounding_context', '')[:1200]}...
+**Surrounding excerpt:**
+{_citation_excerpt(citation)}
 
 ---
 

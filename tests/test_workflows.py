@@ -68,6 +68,7 @@ def test_paginate_without_skipping_unprocessed_articles(tmp_path):
     session = MagicMock()
     response = session.get.return_value.__aenter__.return_value
     response.status = 200
+    response.raise_for_status = MagicMock()
     response.json = AsyncMock(
         return_value={
             "items": [

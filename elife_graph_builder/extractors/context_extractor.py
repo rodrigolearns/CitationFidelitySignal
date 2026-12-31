@@ -1,13 +1,16 @@
 """Extract citation contexts from JATS XML articles."""
 
 import re
-from typing import List, Optional, Tuple
+from typing import List, Optional
 from lxml import etree
 import logging
 
 from ..models import CitationContext
 
 logger = logging.getLogger(__name__)
+
+# NUL is forbidden in XML, so this temporary marker cannot collide with prose.
+_ANCHOR = "\x00"
 
 
 class CitationContextExtractor:
@@ -46,7 +49,7 @@ class CitationContextExtractor:
         instance_id = 1
         
         # Find all <xref> tags that reference this ref_id
-        xrefs = root.xpath(f'.//xref[@ref-type="bibr" and @rid="{ref_id}"]')
+        xrefs = root.xpath('.//xref[@ref-type="bibr" and @rid=$ref]', ref=ref_id)
         
         for xref in xrefs:
             context = self._extract_context_for_xref(
@@ -87,30 +90,17 @@ class CitationContextExtractor:
         # Get section name
         section = self._get_section_name(xref)
         
-        # Extract paragraph text
-        para_text = self._extract_paragraph_text(paragraph)
-        
-        # Split into sentences
-        sentences = self._split_sentences(para_text)
-        
-        if not sentences:
+        # Match the XML node itself. Identical citation labels can occur in
+        # several sentences, and punctuation within the label is not a boundary.
+        in_text_citation = " ".join("".join(xref.itertext()).split())
+        sentences = self._split_sentences(self._extract_text(paragraph, anchor=xref))
+        citation_sentence_idx = next(i for i, sentence in enumerate(sentences) if _ANCHOR in sentence)
+        sentences[citation_sentence_idx] = sentences[citation_sentence_idx].replace(
+            _ANCHOR, in_text_citation
+        ).strip()
+        if not sentences[citation_sentence_idx]:
             return None
-        
-        # Extract the in-text citation text (e.g., "Smith et al., 2020")
-        in_text_citation = self._extract_text(xref).strip()
-        
-        # Find which sentence contains the citation
-        citation_sentence_idx = self._find_citation_sentence(
-            sentences, 
-            in_text_citation
-        )
-        
-        if citation_sentence_idx is None:
-            logger.warning(
-                f"Could not locate citation sentence in {source_article_id}"
-            )
-            return None
-        
+
         # Extract 4-sentence window (2 before, citation, 1 after)
         context = self._build_context(
             sentences,
@@ -143,7 +133,7 @@ class CitationContextExtractor:
             if current.tag == 'sec':
                 title_elem = current.find('./title')  # Direct child only
                 if title_elem is not None:
-                    sections.append(self._extract_text(title_elem))
+                    sections.append(self._extract_text(title_elem).strip())
             current = current.getparent()
         
         # Try to find a main section by checking from outermost to innermost
@@ -180,29 +170,16 @@ class CitationContextExtractor:
             # Return the original title if it doesn't match standard sections
             return section_title
     
-    def _extract_paragraph_text(self, paragraph: etree.Element) -> str:
-        """Extract all text from a paragraph, preserving inline citations."""
-        return self._extract_text(paragraph)
-    
-    def _extract_text(self, element: etree.Element) -> str:
-        """Recursively extract text from an element and its children."""
-        text_parts = []
-        
-        # Get element's direct text
-        if element.text:
-            text_parts.append(element.text)
-        
-        # Get text from children
+    def _extract_text(self, element: etree.Element, anchor: Optional[etree.Element] = None) -> str:
+        """Preserve inline whitespace and optionally mark one specific xref."""
+        if element is anchor:
+            return _ANCHOR
+        parts = [element.text or ""]
         for child in element:
-            # For xref tags, just include the text content
-            text_parts.append(self._extract_text(child))
-            
-            # Get tail text after child
-            if child.tail:
-                text_parts.append(child.tail)
-        
-        return ''.join(text_parts).strip()
-    
+            parts.append(self._extract_text(child, anchor))
+            parts.append(child.tail or "")
+        return "".join(parts)
+
     def _split_sentences(self, text: str) -> List[str]:
         """Split text into sentences."""
         # Clean up whitespace
@@ -215,26 +192,6 @@ class CitationContextExtractor:
         sentences = [s.strip() for s in sentences if s.strip()]
         
         return sentences
-    
-    def _find_citation_sentence(
-        self, 
-        sentences: List[str], 
-        citation_text: str
-    ) -> Optional[int]:
-        """Find which sentence contains the citation."""
-        # Try exact match first
-        for i, sentence in enumerate(sentences):
-            if citation_text in sentence:
-                return i
-        
-        # Try fuzzy match (citation might be split across elements)
-        citation_words = set(citation_text.lower().split())
-        for i, sentence in enumerate(sentences):
-            sentence_words = set(sentence.lower().split())
-            if citation_words.issubset(sentence_words):
-                return i
-        
-        return None
     
     def _build_context(
         self,
