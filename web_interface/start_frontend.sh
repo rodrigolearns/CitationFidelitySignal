@@ -1,18 +1,7 @@
-#!/bin/bash
-
-echo "🚀 Starting React Frontend..."
-echo "================================"
-
+#!/usr/bin/env bash
+set -euo pipefail
 cd "$(dirname "$0")/frontend"
-
-# Install dependencies if needed
-if [ ! -d "node_modules" ]; then
-    echo "📦 Installing npm dependencies..."
-    npm install
+if [[ ! -x node_modules/.bin/vite ]]; then
+    npm ci
 fi
-
-echo ""
-echo "🎉 Starting Vite dev server on http://localhost:3000"
-echo ""
-
-npm run dev
+exec npm run dev
